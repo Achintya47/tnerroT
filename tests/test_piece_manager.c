@@ -1,17 +1,10 @@
 /**
- * @brief Unit tests for piece_manager.c: creation/teardown, rarest-first
- *        piece selection, block-by-block storage, SHA1 verification (both
- *        the success and the corrupt-piece/re-download paths), and the
- *        completion counters.
+ * @brief Unit tests for piece_manager.c: block claiming and ownership,
+ *        storing, release on disconnect, SHA1 failure recovery, selection
+ *        order and rarity. Compile with -DBLOCK_SIZE=4.
  *
- * Compiled with -DBLOCK_SIZE=4 (see the Makefile/CI step for this test)
- * so a tiny, hand-computed torrent can still exercise the multi-block
- * path without needing megabytes of test data.
- *
- * Builds a Torrent by hand rather than going through torrent_parse() —
- * piece_manager.c only depends on a handful of Torrent fields (piece
- * length, total length, per-piece SHA1 hashes), so this keeps the test
- * self-contained and independent of the bencoder.
+ * These are deterministic, single-threaded tests that replay the call
+ * orders concurrent sessions can produce.
  */
 #include <stdio.h>
 #include <string.h>
@@ -80,162 +73,125 @@ static void test_create_rejects_bad_input(void) {
     CHECK(piece_manager_create(&t) == NULL, "piece_manager_create: zero-piece torrent returns NULL");
 }
 
-static void test_block_storage_multi_block_piece(void) {
+#define ALL 0xC0 /* bitfield: peer has both pieces (MSB-first) */
+
+static StoreResult put(PieceManager* pm, uint16_t s, uint32_t p, uint32_t begin, const char* d) {
+    return piece_manager_store_block(pm, s, p, begin, (const uint8_t*)d, 4);
+}
+
+static ClaimResult claim(PieceManager* pm, uint16_t s, uint8_t bf, BlockRequest* r) {
+    return piece_manager_claim_block(pm, s, &bf, 1, r);
+}
+
+static void test_two_sessions_share_a_piece(void) {
     Torrent* t = make_test_torrent();
     PieceManager* pm = piece_manager_create(t);
+    BlockRequest a, b, c, d;
 
-    uint32_t begin, length;
+    CHECK(claim(pm, 1, ALL, &a) == CLAIM_OK && a.piece == 0 && a.begin == 0, "claim: first block");
+    CHECK(claim(pm, 2, ALL, &b) == CLAIM_OK && b.piece == 0 && b.begin == 4, "claim: second session joins the same piece");
+    CHECK(claim(pm, 3, ALL, &c) == CLAIM_OK && c.piece == 1, "claim: next session starts the next piece");
+    CHECK(claim(pm, 4, ALL, &d) == CLAIM_WAIT, "claim: WAIT when every needed block is taken");
 
-    /* First block of piece 0 not yet stored */
-    int has_block = piece_manager_next_block(pm, 0, &begin, &length);
-    CHECK(has_block == 1, "piece_manager_next_block: reports a block available before anything is stored");
-    CHECK(begin == 0 && length == 4, "piece_manager_next_block: first block is [0, 4)");
-
-    int rc = piece_manager_store_block(pm, 0, 0, (const uint8_t*)"AAAA", 4);
-    CHECK(rc == 1, "piece_manager_store_block: first of two blocks stores as 'still incomplete'");
-    CHECK(piece_manager_is_piece_complete(pm, 0) == 0, "piece_manager_is_piece_complete: false after 1/2 blocks");
-
-    piece_manager_next_block(pm, 0, &begin, &length);
-    CHECK(begin == 4 && length == 4, "piece_manager_next_block: second block is [4, 4)");
-
-    rc = piece_manager_store_block(pm, 0, 4, (const uint8_t*)"BBBB", 4);
-    CHECK(rc == 2, "piece_manager_store_block: final block completes AND verifies the piece");
-    CHECK(piece_manager_is_piece_complete(pm, 0) == 1, "piece_manager_is_piece_complete: true after verification");
-    CHECK(memcmp(pm->file_buffer, PIECE0_DATA, 8) == 0, "piece_manager_store_block: bytes land at the correct buffer offset");
-
-    int no_more = piece_manager_next_block(pm, 0, &begin, &length);
-    CHECK(no_more == 0, "piece_manager_next_block: no blocks left once piece is fully stored");
+    CHECK(put(pm, 2, 0, 0, "AAAA") == STORE_REJECTED, "store: another session's block is rejected");
+    CHECK(put(pm, 2, 0, 4, "BBBB") == STORE_OK, "store: out-of-order block accepted");
+    CHECK(put(pm, 2, 0, 4, "XXXX") == STORE_REJECTED, "store: duplicate rejected");
+    CHECK(put(pm, 1, 0, 0, "AAAA") == STORE_COMPLETE, "store: last block completes the piece");
+    CHECK(memcmp(pm->file_buffer, PIECE0_DATA, 8) == 0, "store: bytes at the right offsets");
+    CHECK(pm->pieces_complete == 1, "store: piece counted once");
+    CHECK(claim(pm, 4, 0x80, &d) == CLAIM_NONE, "claim: NONE when the peer has nothing left we need");
 
     piece_manager_destroy(pm);
     free_test_torrent(t);
 }
 
-static void test_corrupt_piece_is_rejected_and_resettable(void) {
+static void test_release_peer(void) {
     Torrent* t = make_test_torrent();
     PieceManager* pm = piece_manager_create(t);
+    BlockRequest a, b, c;
 
-    /* Piece 1 is a single block; feed it the WRONG 4 bytes. */
-    int rc = piece_manager_store_block(pm, 1, 0, (const uint8_t*)"ZZZZ", 4);
-    CHECK(rc == -1, "piece_manager_store_block: corrupt final block fails SHA1 verification (-1)");
-    CHECK(piece_manager_is_piece_complete(pm, 1) == 0, "piece_manager_is_piece_complete: false after failed verification");
+    claim(pm, 1, ALL, &a);
+    claim(pm, 2, ALL, &b);
+    uint64_t before = pm->generation;
+    piece_manager_release_peer(pm, 2);
+    CHECK(pm->generation != before, "release: waiting threads are signalled");
+    CHECK(pm->pieces[0].state == PIECE_ACTIVE, "release: piece stays active while another session holds a block");
+    CHECK(claim(pm, 3, ALL, &c) == CLAIM_OK && c.piece == 0 && c.begin == 4, "release: abandoned block is reassigned");
+    CHECK(put(pm, 2, 0, 4, "BBBB") == STORE_REJECTED, "release: the old owner can no longer store");
 
-    uint32_t begin, length;
-    int has_block = piece_manager_next_block(pm, 1, &begin, &length);
-    CHECK(has_block == 1 && begin == 0, "piece_manager_next_block: piece is re-requestable from scratch after a bad hash");
-
-    /* Now feed the correct bytes — it should verify this time. */
-    rc = piece_manager_store_block(pm, 1, 0, (const uint8_t*)PIECE1_DATA, 4);
-    CHECK(rc == 2, "piece_manager_store_block: correct retry verifies successfully");
-    CHECK(piece_manager_is_piece_complete(pm, 1) == 1, "piece_manager_is_piece_complete: true after successful retry");
+    piece_manager_release_peer(pm, 1);
+    piece_manager_release_peer(pm, 3);
+    CHECK(pm->pieces[0].state == PIECE_MISSING && pm->pieces[0].blocks_free == 2, "release: empty piece returns to MISSING");
 
     piece_manager_destroy(pm);
     free_test_torrent(t);
 }
 
-static void test_store_block_rejects_bad_arguments(void) {
+static void test_bad_hash_recovery(void) {
     Torrent* t = make_test_torrent();
     PieceManager* pm = piece_manager_create(t);
+    BlockRequest a, b;
 
-    int rc_bad_index = piece_manager_store_block(pm, 99, 0, (const uint8_t*)"AAAA", 4);
-    CHECK(rc_bad_index == 0, "piece_manager_store_block: out-of-range piece_index rejected");
+    claim(pm, 1, 0x80, &a);
+    claim(pm, 2, 0x80, &b);
+    put(pm, 1, 0, 0, "ZZZZ");
+    CHECK(put(pm, 2, 0, 4, "BBBB") == STORE_BAD_SHARED, "bad hash: shared failure does not blame one session");
+    CHECK(pm->pieces[0].state == PIECE_MISSING && pm->pieces[0].exclusive, "bad hash: piece reset, now exclusive");
+    piece_manager_release_peer(pm, 1); /* must not disturb the next claimant */
 
-    int rc_bad_begin = piece_manager_store_block(pm, 0, 100, (const uint8_t*)"AAAA", 4);
-    CHECK(rc_bad_begin == 0, "piece_manager_store_block: begin past piece length rejected");
+    CHECK(claim(pm, 2, 0x80, &a) == CLAIM_OK, "exclusive: one session claims");
+    CHECK(claim(pm, 3, 0x80, &b) == CLAIM_WAIT, "exclusive: others cannot join");
+    put(pm, 2, 0, 0, "AAAA");
+    piece_manager_release_peer(pm, 2);
+    CHECK(pm->pieces[0].blocks_have == 0, "exclusive: partial data is discarded on release");
 
-    int rc_overrun = piece_manager_store_block(pm, 0, 4, (const uint8_t*)"AAAAAAAA", 8);
-    CHECK(rc_overrun == 0, "piece_manager_store_block: begin+length past piece length rejected");
+    claim(pm, 3, 0x80, &a);
+    put(pm, 3, 0, 0, "ZZZZ");
+    claim(pm, 3, 0x80, &a);
+    CHECK(put(pm, 3, 0, 4, "ZZZZ") == STORE_BAD_SOLE, "bad hash: sole supplier is identified");
+    claim(pm, 4, 0x80, &a);
+    put(pm, 4, 0, 0, "AAAA");
+    claim(pm, 4, 0x80, &a);
+    CHECK(put(pm, 4, 0, 4, "BBBB") == STORE_COMPLETE, "bad hash: a good retry completes");
+    CHECK(pm->pieces_complete == 1, "bad hash: counted exactly once");
 
     piece_manager_destroy(pm);
     free_test_torrent(t);
 }
 
-static void test_all_complete_and_pieces_remaining(void) {
+static void test_bad_arguments(void) {
     Torrent* t = make_test_torrent();
     PieceManager* pm = piece_manager_create(t);
+    BlockRequest a;
 
-    CHECK(piece_manager_all_complete(pm) == 0, "piece_manager_all_complete: false with nothing downloaded");
-    CHECK(piece_manager_pieces_remaining(pm) == 2, "piece_manager_pieces_remaining: 2 remaining initially");
-
-    piece_manager_store_block(pm, 0, 0, (const uint8_t*)"AAAA", 4);
-    piece_manager_store_block(pm, 0, 4, (const uint8_t*)"BBBB", 4);
-    CHECK(piece_manager_pieces_remaining(pm) == 1, "piece_manager_pieces_remaining: 1 remaining after piece 0");
-
-    piece_manager_store_block(pm, 1, 0, (const uint8_t*)PIECE1_DATA, 4);
-    CHECK(piece_manager_all_complete(pm) == 1, "piece_manager_all_complete: true once every piece verifies");
-    CHECK(piece_manager_pieces_remaining(pm) == 0, "piece_manager_pieces_remaining: 0 once fully complete");
+    claim(pm, 1, ALL, &a);
+    CHECK(put(pm, 1, 99, 0, "AAAA") == STORE_REJECTED, "store: bad piece index");
+    CHECK(put(pm, 1, 0, 100, "AAAA") == STORE_REJECTED, "store: begin past the piece");
+    CHECK(put(pm, 1, 0, 2, "AAAA") == STORE_REJECTED, "store: misaligned begin");
+    CHECK(piece_manager_store_block(pm, 1, 0, 0, (const uint8_t*)"AAAAAAAA", 8) == STORE_REJECTED, "store: oversize block");
+    CHECK(piece_manager_store_block(pm, 1, 0, 0, (const uint8_t*)"AA", 2) == STORE_REJECTED, "store: short block");
+    CHECK(put(pm, 1, 0, 0, "AAAA") == STORE_OK, "store: the claim survives rejected attempts");
 
     piece_manager_destroy(pm);
     free_test_torrent(t);
 }
 
-/* bitfield_len is (num_pieces + 7) / 8 = 1 byte for a 2-piece torrent.
-   Bit layout is MSB-first: bit 7 of byte 0 = piece 0, bit 6 = piece 1. */
-static void test_rarest_first_selection(void) {
+static void test_rarity(void) {
     Torrent* t = make_test_torrent();
     PieceManager* pm = piece_manager_create(t);
+    BlockRequest a;
+    uint8_t one = 0x80, both = ALL;
 
-    unsigned char peer_a_bitfield = 0x80; /* has piece 0 only */
-    unsigned char peer_b_bitfield = 0xC0; /* has both pieces */
+    piece_manager_add_peer_bitfield(pm, &one, 1);
+    piece_manager_add_peer_bitfield(pm, &both, 1);
+    CHECK(claim(pm, 1, ALL, &a) == CLAIM_OK && a.piece == 1, "claim: rarest untouched piece first");
 
-    piece_manager_add_peer_bitfield(pm, &peer_a_bitfield, 1);
-    piece_manager_add_peer_bitfield(pm, &peer_b_bitfield, 1);
-    /* rarity: piece 0 = 2 peers, piece 1 = 1 peer -> piece 1 is rarer */
-
-    /* peer_b has both pieces; rarest-first must pick piece 1 (rarity 1) over
-       piece 0 (rarity 2), even though piece 0 sorts first by index. */
-    int chosen = piece_manager_select_piece(pm, &peer_b_bitfield, 1);
-    CHECK(chosen == 1, "piece_manager_select_piece: picks the rarer piece (1), not just the first available");
-    CHECK(pm->pieces[1].state == PIECE_IN_PROGRESS, "piece_manager_select_piece: marks the chosen piece IN_PROGRESS");
-
-    /* peer_a only has piece 0; even though piece 1 is rarer, peer_a can't
-       supply it, so piece 0 must be selected instead. */
-    int chosen_a = piece_manager_select_piece(pm, &peer_a_bitfield, 1);
-    CHECK(chosen_a == 0, "piece_manager_select_piece: only offers pieces the given peer actually has");
-
-    /* Now nothing MISSING remains for peer_b (both pieces claimed). */
-    int chosen_none = piece_manager_select_piece(pm, &peer_b_bitfield, 1);
-    CHECK(chosen_none == -1, "piece_manager_select_piece: returns -1 once no MISSING piece is available for this peer");
-
-    piece_manager_destroy(pm);
-    free_test_torrent(t);
-}
-
-static void test_release_piece_resets_in_progress(void) {
-    Torrent* t = make_test_torrent();
-    PieceManager* pm = piece_manager_create(t);
-
-    unsigned char bitfield = 0xC0; /* peer has both pieces */
-
-    int chosen = piece_manager_select_piece(pm, &bitfield, 1);
-    CHECK(pm->pieces[chosen].state == PIECE_IN_PROGRESS, "setup: selected piece is IN_PROGRESS");
-
-    piece_manager_release_piece(pm, (uint32_t)chosen);
-    CHECK(pm->pieces[chosen].state == PIECE_MISSING, "piece_manager_release_piece: IN_PROGRESS piece resets to MISSING");
-
-    /* Releasing an already-complete piece must be a safe no-op. */
-    piece_manager_store_block(pm, 1, 0, (const uint8_t*)PIECE1_DATA, 4);
-    piece_manager_release_piece(pm, 1);
-    CHECK(pm->pieces[1].state == PIECE_COMPLETE, "piece_manager_release_piece: does not disturb an already-COMPLETE piece");
-
-    piece_manager_destroy(pm);
-    free_test_torrent(t);
-}
-
-static void test_remove_peer_bitfield_decrements_rarity(void) {
-    Torrent* t = make_test_torrent();
-    PieceManager* pm = piece_manager_create(t);
-
-    unsigned char bitfield = 0x80; /* has piece 0 */
-
-    piece_manager_add_peer_bitfield(pm, &bitfield, 1);
-    CHECK(pm->rarity[0] == 1, "piece_manager_add_peer_bitfield: rarity incremented on announce");
-
-    piece_manager_remove_peer_bitfield(pm, &bitfield, 1);
-    CHECK(pm->rarity[0] == 0, "piece_manager_remove_peer_bitfield: rarity decremented on disconnect");
-
-    /* Must never underflow below zero even if called more than announced. */
-    piece_manager_remove_peer_bitfield(pm, &bitfield, 1);
-    CHECK(pm->rarity[0] == 0, "piece_manager_remove_peer_bitfield: does not underflow past zero");
+    piece_manager_add_have(pm, 1);
+    CHECK(pm->rarity[1] == 2, "rarity: HAVE is counted");
+    piece_manager_remove_peer_bitfield(pm, &both, 1);
+    piece_manager_remove_peer_bitfield(pm, &both, 1);
+    piece_manager_remove_peer_bitfield(pm, &both, 1);
+    CHECK(pm->rarity[0] == 0 && pm->rarity[1] == 0, "rarity: never underflows");
 
     piece_manager_destroy(pm);
     free_test_torrent(t);
@@ -244,13 +200,11 @@ static void test_remove_peer_bitfield_decrements_rarity(void) {
 int main(void) {
     test_create_and_destroy();
     test_create_rejects_bad_input();
-    test_block_storage_multi_block_piece();
-    test_corrupt_piece_is_rejected_and_resettable();
-    test_store_block_rejects_bad_arguments();
-    test_all_complete_and_pieces_remaining();
-    test_rarest_first_selection();
-    test_release_piece_resets_in_progress();
-    test_remove_peer_bitfield_decrements_rarity();
+    test_two_sessions_share_a_piece();
+    test_release_peer();
+    test_bad_hash_recovery();
+    test_bad_arguments();
+    test_rarity();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

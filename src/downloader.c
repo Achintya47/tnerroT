@@ -4,16 +4,13 @@
  *
  *   1. peer_download_session() — everything needed for ONE peer:
  *      connect -> handshake -> read bitfield/have until unchoked ->
- *      loop { pick rarest piece this peer has -> request its blocks
- *      one at a time -> hand each to piece_manager }. This is the
- *      "single-peer, single-piece PoC" logic, and it's exactly what
- *      each thread below runs — nothing peer-specific lives outside it.
+ *      loop { claim one block -> request it -> hand it to piece_manager }.
+ *      This is exactly what each thread below runs — nothing peer-specific lives outside it.
  *
  *   2. start_download() — spins up one Windows thread per peer (capped
  *      at MAX_CONCURRENT_PEERS), all hammering the same PieceManager.
- *      Pieces are the unit of ownership (see piece_manager.h), so no
- *      two threads ever write overlapping bytes of file_buffer and no
- *      locking is needed on the hot path.
+ *      Blocks are the unit of ownership (see piece_manager.h), so several
+ *      peers can fill one piece and no two threads write the same bytes.
  *
  * No pipelining and no WSAPoll yet on purpose — one block requested at a
  * time, one blocking recv() per thread. Good enough for correctness first;
@@ -48,15 +45,64 @@ static uint32_t count_set_bits(const uint8_t* data, uint32_t len) {
     return count;
 }
 
+static uint32_t read_u32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+}
+
+/* Applies a BITFIELD / HAVE / CHOKE / UNCHOKE message to the connection,
+   keeping the manager's rarity counts in step with pc->bitfield. */
+static void handle_state_message(PeerConnection* pc, PieceManager* pm,
+    const PeerMessage* msg, int* registered) {
+
+    switch (msg->id) {
+        case MSG_BITFIELD:
+            if (*registered)
+                piece_manager_remove_peer_bitfield(pm, pc->bitfield, pc->bitfield_len);
+            peer_set_bitfield(pc, msg->payload, msg->length);
+            piece_manager_add_peer_bitfield(pm, pc->bitfield, pc->bitfield_len);
+            *registered = 1;
+            log_msg(LOG_INFO, pc->ip, pc->port, "bitfield received: has %u/%u pieces",
+                count_set_bits(pc->bitfield, pc->bitfield_len), pm->num_pieces);
+            break;
+
+        case MSG_HAVE:
+            if (msg->length >= 4) {
+                uint32_t idx = read_u32(msg->payload);
+
+                if (idx < pm->num_pieces && !peer_has_piece(pc, idx)) {
+                    peer_mark_have(pc, idx);
+
+                    if (peer_has_piece(pc, idx)) {
+                        piece_manager_add_have(pm, idx);
+                        *registered = 1;
+                    }
+                }
+                log_msg(LOG_DEBUG, pc->ip, pc->port, "have piece %u", idx);
+            }
+            break;
+
+        case MSG_CHOKE:
+            pc->peer_choking = 1;
+            log_msg(LOG_DEBUG, pc->ip, pc->port, "choked");
+            break;
+
+        case MSG_UNCHOKE:
+            pc->peer_choking = 0;
+            log_msg(LOG_INFO, pc->ip, pc->port, "unchoked — ready to download");
+            break;
+
+        default:
+            /* keep-alive, and requests from peers we don't upload to */
+            break;
+    }
+}
+
 /**
- * @brief Drains messages until either we're unchoked (ready to download)
- *        or the connection dies. Along the way it registers the peer's
- *        bitfield/have announcements with the piece manager, and answers
- *        BITFIELD/HAVE by (re)declaring interest whenever we're not
- *        already interested.
+ * @brief Drains messages until we're unchoked or the connection dies.
  * @return 1 if unchoked and ready, 0 on any failure/EOF.
  */
-static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* bitfield_registered) {
+static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* registered) {
     while (1) {
         PeerMessage msg;
 
@@ -65,44 +111,7 @@ static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* bitfie
             return 0;
         }
 
-        switch (msg.id) {
-            case MSG_KEEPALIVE:
-                log_msg(LOG_DEBUG, pc->ip, pc->port, "keep-alive");
-                break;
-
-            case MSG_BITFIELD:
-                peer_set_bitfield(pc, msg.payload, msg.length);
-                piece_manager_add_peer_bitfield(pm, pc->bitfield, pc->bitfield_len);
-                *bitfield_registered = 1;
-                log_msg(LOG_INFO, pc->ip, pc->port, "bitfield received: has %u/%u pieces",
-                    count_set_bits(pc->bitfield, pc->bitfield_len), pm->num_pieces);
-                break;
-
-            case MSG_HAVE:
-                if (msg.length >= 4) {
-                    uint32_t idx = ((uint32_t)msg.payload[0] << 24) | ((uint32_t)msg.payload[1] << 16) |
-                                   ((uint32_t)msg.payload[2] << 8)  |  (uint32_t)msg.payload[3];
-                    peer_mark_have(pc, idx);
-                    log_msg(LOG_DEBUG, pc->ip, pc->port, "have piece %u", idx);
-                }
-                break;
-
-            case MSG_CHOKE:
-                pc->peer_choking = 1;
-                log_msg(LOG_DEBUG, pc->ip, pc->port, "choked");
-                break;
-
-            case MSG_UNCHOKE:
-                pc->peer_choking = 0;
-                log_msg(LOG_INFO, pc->ip, pc->port, "unchoked — ready to download");
-                break;
-
-            default:
-                /* interested/not-interested/request/piece/cancel from a
-                   peer we haven't uploaded to yet — nothing to do here */
-                break;
-        }
-
+        handle_state_message(pc, pm, &msg, registered);
         peer_free_message(&msg);
 
         if (!pc->am_interested) {
@@ -115,111 +124,101 @@ static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* bitfie
     }
 }
 
-/**
- * @brief Requests every remaining block of 'piece_index' one at a time,
- *        storing each as it arrives. Bails out (returning 0) on choke or
- *        any I/O failure.
- * @return 1 piece complete; 0 failed and the caller still owns the piece,
- *         so it must release it; -1 failed hash verification, where the
- *         piece manager has already released it (releasing again could
- *         free another thread's claim).
- */
-static int download_piece(PeerConnection* pc, PieceManager* pm, uint32_t piece_index) {
-    uint32_t begin, length;
+/* Processes whatever arrived while this thread was waiting for work, so a
+   queued CHOKE/UNCHOKE pair isn't mistaken for a choke of the next request. */
+static int drain_messages(PeerConnection* pc, PieceManager* pm, int* registered) {
+    while (peer_has_data(pc)) {
+        PeerMessage msg;
 
-    while (piece_manager_next_block(pm, piece_index, &begin, &length)) {
-
-        log_msg(LOG_DEBUG, pc->ip, pc->port, "requesting piece %u block @%u (%u bytes)",
-            piece_index, begin, length);
-
-        if (!peer_send_request(pc, piece_index, begin, length)) {
-            log_msg(LOG_WARN, pc->ip, pc->port, "failed to send request for piece %u @%u — connection lost",
-                piece_index, begin);
+        if (!peer_recv_message(pc, &msg))
             return 0;
-        }
 
-        int got_this_block = 0;
-        time_t requested_at = time(NULL);
-
-        while (!got_this_block) {
-            PeerMessage msg;
-
-            if (difftime(time(NULL), requested_at) > PEER_IO_TIMEOUT_SEC) {
-                log_msg(LOG_WARN, pc->ip, pc->port,
-                    "timed out waiting for piece %u block @%u", piece_index, begin);
-                return 0;
-            }
-
-            if (!peer_recv_message(pc, &msg)) {
-                log_msg(LOG_WARN, pc->ip, pc->port,
-                    "connection lost waiting for piece %u block @%u", piece_index, begin);
-                return 0;
-            }
-
-            if (msg.id == MSG_PIECE && msg.length >= 8) {
-                uint32_t r_index = ((uint32_t)msg.payload[0] << 24) | ((uint32_t)msg.payload[1] << 16) |
-                                    ((uint32_t)msg.payload[2] << 8)  |  (uint32_t)msg.payload[3];
-                uint32_t r_begin = ((uint32_t)msg.payload[4] << 24) | ((uint32_t)msg.payload[5] << 16) |
-                                    ((uint32_t)msg.payload[6] << 8)  |  (uint32_t)msg.payload[7];
-
-                if (r_index == piece_index && r_begin == begin) {
-                    int rc = piece_manager_store_block(pm, piece_index, r_begin,
-                        msg.payload + 8, msg.length - 8);
-
-                    peer_free_message(&msg);
-
-                    if (rc == -1) {
-                        log_msg(LOG_WARN, pc->ip, pc->port,
-                            "piece %u FAILED SHA1 verification — discarding, will retry from another peer",
-                            piece_index);
-                        return -1;
-                    }
-
-                    if (rc == 0) {
-                        log_msg(LOG_ERROR, pc->ip, pc->port,
-                            "piece %u block @%u rejected by piece manager (bad begin/length)",
-                            piece_index, begin);
-                        return 0;
-                    }
-
-                    if (rc == 2)
-                        log_msg(LOG_INFO, pc->ip, pc->port, "piece %u COMPLETE and verified (SHA1 OK)", piece_index);
-                    else
-                        log_msg(LOG_DEBUG, pc->ip, pc->port, "received piece %u block @%u", piece_index, begin);
-
-                    got_this_block = 1;
-                    continue;
-                }
-
-                log_msg(LOG_DEBUG, pc->ip, pc->port,
-                    "ignoring stale/mismatched block (got piece %u @%u, expected piece %u @%u)",
-                    r_index, r_begin, piece_index, begin);
-            }
-            else if (msg.id == MSG_CHOKE) {
-                pc->peer_choking = 1;
-                log_msg(LOG_WARN, pc->ip, pc->port, "choked mid-piece %u — aborting this piece", piece_index);
-                peer_free_message(&msg);
-                return 0;
-            }
-            else if (msg.id == MSG_HAVE && msg.length >= 4) {
-                uint32_t idx = ((uint32_t)msg.payload[0] << 24) | ((uint32_t)msg.payload[1] << 16) |
-                               ((uint32_t)msg.payload[2] << 8)  |  (uint32_t)msg.payload[3];
-                peer_mark_have(pc, idx);
-            }
-            /* anything else (keep-alive, requests from them, etc.) — ignore */
-
-            peer_free_message(&msg);
-        }
+        handle_state_message(pc, pm, &msg, registered);
+        peer_free_message(&msg);
     }
 
     return 1;
 }
 
+/**
+ * @brief Requests one claimed block and waits for it.
+ * @return 1 if stored (the session may continue), 0 if the session must end.
+ *         The caller releases any block still claimed.
+ */
+static int download_block(PeerConnection* pc, PieceManager* pm, uint16_t session,
+    const BlockRequest* req, int* registered, uint32_t* pieces_completed) {
+
+    log_msg(LOG_DEBUG, pc->ip, pc->port, "requesting piece %u block @%u (%u bytes)",
+        req->piece, req->begin, req->length);
+
+    if (!peer_send_request(pc, req->piece, req->begin, req->length)) {
+        log_msg(LOG_WARN, pc->ip, pc->port, "failed to send request for piece %u @%u — connection lost",
+            req->piece, req->begin);
+        return 0;
+    }
+
+    time_t requested_at = time(NULL);
+
+    while (difftime(time(NULL), requested_at) <= PEER_IO_TIMEOUT_SEC) {
+        PeerMessage msg;
+
+        if (!peer_recv_message(pc, &msg)) {
+            log_msg(LOG_WARN, pc->ip, pc->port,
+                "connection lost waiting for piece %u block @%u", req->piece, req->begin);
+            return 0;
+        }
+
+        if (msg.id == MSG_PIECE && msg.length >= 8 &&
+            read_u32(msg.payload) == req->piece && read_u32(msg.payload + 4) == req->begin) {
+
+            StoreResult rc = piece_manager_store_block(pm, session, req->piece, req->begin,
+                msg.payload + 8, msg.length - 8);
+
+            peer_free_message(&msg);
+
+            switch (rc) {
+                case STORE_COMPLETE:
+                    (*pieces_completed)++;
+                    log_msg(LOG_INFO, pc->ip, pc->port,
+                        "piece %u COMPLETE and verified (SHA1 OK)", req->piece);
+                    return 1;
+                case STORE_OK:
+                    return 1;
+                case STORE_BAD_SHARED:
+                    log_msg(LOG_WARN, pc->ip, pc->port,
+                        "piece %u FAILED SHA1 (several contributors) — retrying from one peer", req->piece);
+                    return 1;
+                case STORE_BAD_SOLE:
+                    log_msg(LOG_WARN, pc->ip, pc->port,
+                        "piece %u FAILED SHA1, all from this peer — dropping it", req->piece);
+                    return 0;
+                default:
+                    log_msg(LOG_ERROR, pc->ip, pc->port,
+                        "piece %u block @%u rejected (bad length)", req->piece, req->begin);
+                    return 0;
+            }
+        }
+
+        handle_state_message(pc, pm, &msg, registered);
+        peer_free_message(&msg);
+
+        if (pc->peer_choking) {
+            log_msg(LOG_WARN, pc->ip, pc->port, "choked mid-piece %u — ending session", req->piece);
+            return 0;
+        }
+    }
+
+    log_msg(LOG_WARN, pc->ip, pc->port, "timed out waiting for piece %u block @%u",
+        req->piece, req->begin);
+    return 0;
+}
+
 void peer_download_session(Torrent* torrent, PieceManager* pm,
-    uint32_t peer_ip, uint16_t peer_port, const unsigned char my_peer_id[20]) {
+    uint32_t peer_ip, uint16_t peer_port, const unsigned char my_peer_id[20],
+    uint16_t session_id) {
 
     PeerConnection pc;
-    uint32_t pieces_downloaded = 0;
+    uint32_t pieces_completed = 0;
 
     log_msg(LOG_INFO, peer_ip, peer_port, "session starting");
 
@@ -241,40 +240,44 @@ void peer_download_session(Torrent* torrent, PieceManager* pm,
         return;
     }
 
-    int bitfield_registered = 0;
+    int registered = 0;
 
-    if (!wait_until_unchoked(&pc, pm, &bitfield_registered))
+    if (!wait_until_unchoked(&pc, pm, &registered))
         goto cleanup;
 
     while (1) {
-        int piece_index = piece_manager_select_piece(pm, pc.bitfield, pc.bitfield_len);
+        BlockRequest req;
+        ClaimResult claim = piece_manager_claim_block(pm, session_id,
+            pc.bitfield, pc.bitfield_len, &req);
 
-        if (piece_index < 0) {
+        if (claim == CLAIM_NONE) {
             log_msg(LOG_INFO, pc.ip, pc.port, "no more needed pieces from this peer — ending session");
-            break; /* this peer has nothing left that we still need */
+            break;
         }
 
-        log_msg(LOG_DEBUG, pc.ip, pc.port, "selected piece %d (rarest-first)", piece_index);
+        if (claim == CLAIM_WAIT) {
+            /* Others hold every block we could fetch; one may be released. */
+            piece_manager_wait(pm, req.generation, 1000);
 
-        int rc = download_piece(&pc, pm, (uint32_t)piece_index);
-
-        if (rc != 1) {
-            if (rc == 0)
-                piece_manager_release_piece(pm, (uint32_t)piece_index);
-            break; /* connection is bad (or we got choked) — stop this peer */
+            if (!drain_messages(&pc, pm, &registered))
+                break;
+            if (pc.peer_choking && !wait_until_unchoked(&pc, pm, &registered))
+                break;
+            continue;
         }
 
-        /* download_piece() only returns success once piece_manager has
-           already verified the piece's SHA1 and marked it COMPLETE. */
-        pieces_downloaded++;
+        if (!download_block(&pc, pm, session_id, &req, &registered, &pieces_completed))
+            break;
     }
 
 cleanup:
-    if (bitfield_registered)
+    piece_manager_release_peer(pm, session_id);
+
+    if (registered)
         piece_manager_remove_peer_bitfield(pm, pc.bitfield, pc.bitfield_len);
 
-    log_msg(LOG_INFO, peer_ip, peer_port, "session ended: %u piece(s) downloaded, %u/%u total complete",
-        pieces_downloaded, pm->num_pieces - piece_manager_pieces_remaining(pm), pm->num_pieces);
+    log_msg(LOG_INFO, peer_ip, peer_port, "session ended: completed %u piece(s), %u/%u total complete",
+        pieces_completed, pm->num_pieces - piece_manager_pieces_remaining(pm), pm->num_pieces);
 
     peer_close(&pc);
 }
@@ -287,12 +290,14 @@ typedef struct {
     uint32_t peer_ip;
     uint16_t peer_port;
     unsigned char my_peer_id[20];
+    uint16_t session_id;
 } PeerThreadArgs;
 
 static DWORD WINAPI peer_thread_entry(LPVOID arg) {
     PeerThreadArgs* args = (PeerThreadArgs*)arg;
 
-    peer_download_session(args->torrent, args->pm, args->peer_ip, args->peer_port, args->my_peer_id);
+    peer_download_session(args->torrent, args->pm, args->peer_ip, args->peer_port, args->my_peer_id,
+        args->session_id);
 
     free(args);
     return 0;
@@ -329,6 +334,7 @@ int start_download(Torrent* torrent, PieceManager* pm, const Peer* peers,
         args->peer_ip = peers[i].ip;
         args->peer_port = ntohs(peers[i].port); /* compact format is network-order */
         memcpy(args->my_peer_id, my_peer_id, 20);
+        args->session_id = (uint16_t)(i + 1);
 
         HANDLE h = CreateThread(NULL, 0, peer_thread_entry, args, 0, NULL);
 
@@ -371,7 +377,8 @@ int start_download(Torrent* torrent, PieceManager* pm, const Peer* peers,
         count = MAX_CONCURRENT_PEERS;
 
     for (uint64_t i = 0; i < count; i++) {
-        peer_download_session(torrent, pm, peers[i].ip, ntohs(peers[i].port), my_peer_id);
+        peer_download_session(torrent, pm, peers[i].ip, ntohs(peers[i].port), my_peer_id,
+            (uint16_t)(i + 1));
 
         if (piece_manager_all_complete(pm))
             break;

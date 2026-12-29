@@ -40,7 +40,9 @@ typedef enum {
 } MessageID;
 
 /* Standard block size used for piece requests (BEP 3 convention). */
+#ifndef BLOCK_SIZE
 #define BLOCK_SIZE (16 * 1024)
+#endif
 
 /* Longest a blocking send/recv may stall before the peer is dropped, and
    longest we wait for one requested block (keep-alives or HAVEs would
@@ -99,6 +101,7 @@ int peer_recv_handshake(PeerConnection* pc, const unsigned char expected_info_ha
 int  peer_send_message(PeerConnection* pc, int id, const uint8_t* payload, uint32_t length);
 int  peer_recv_message(PeerConnection* pc, PeerMessage* out); /* blocking; allocates out->payload */
 void peer_free_message(PeerMessage* msg);
+int  peer_has_data(PeerConnection* pc); /* 1 if a recv() would not block */
 
 /* --- Convenience senders for the fixed-shape messages --- */
 int peer_send_keepalive(PeerConnection* pc);

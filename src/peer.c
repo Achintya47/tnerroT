@@ -329,6 +329,16 @@ int peer_recv_message(PeerConnection* pc, PeerMessage* out) {
     return 1;
 }
 
+int peer_has_data(PeerConnection* pc) {
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(pc->sock, &readfds);
+
+    struct timeval tv = { 0, 0 };
+
+    return select((int)pc->sock + 1, &readfds, NULL, NULL, &tv) > 0;
+}
+
 void peer_free_message(PeerMessage* msg) {
     if (!msg)
         return;

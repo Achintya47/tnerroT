@@ -16,13 +16,16 @@
  *        "single peer" logic — start_download() below just runs many of
  *        these concurrently, one per OS thread.
  *
+ * session_id must be non-zero and unique among sessions sharing 'pm'.
+ *
  * Safe (and useful) to call directly, synchronously, for the single-peer
  * proof-of-concept: connect to one peer, handshake, wait for unchoke,
  * download whichever pieces it has, and let piece_manager verify them —
  * before ever touching threads.
  */
 void peer_download_session(Torrent* torrent, PieceManager* pm,
-    uint32_t peer_ip, uint16_t peer_port, const unsigned char my_peer_id[20]);
+    uint32_t peer_ip, uint16_t peer_port, const unsigned char my_peer_id[20],
+    uint16_t session_id);
 
 /**
  * @brief Spawns up to MAX_CONCURRENT_PEERS worker threads (one per entry
