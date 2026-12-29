@@ -66,6 +66,17 @@ int recv_all(socket_t sock, void* buf, size_t len) {
     return 1;
 }
 
+/* Without this a silent peer blocks its thread in recv() forever. */
+static void set_io_timeouts(socket_t sock) {
+#ifdef _WIN32
+    DWORD tv = PEER_IO_TIMEOUT_SEC * 1000;
+#else
+    struct timeval tv = { PEER_IO_TIMEOUT_SEC, 0 };
+#endif
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+}
+
 /**
  * @brief Connects with a bounded timeout instead of the OS default (which
  *        on Windows can be ~20s and would stall a whole worker thread on a
@@ -148,6 +159,8 @@ int peer_connect(PeerConnection* pc, uint32_t ip, uint16_t port) {
         return 0;
     }
 #endif
+
+    set_io_timeouts(pc->sock);
 
     pc->ip   = ip;
     pc->port = port;

@@ -1,0 +1,1361 @@
+diff --git a/include/downloader.h b/include/downloader.h
+index 931764a..e5ca5d1 100644
+--- a/include/downloader.h
++++ b/include/downloader.h
+@@ -16,13 +16,16 @@
+  *        "single peer" logic — start_download() below just runs many of
+  *        these concurrently, one per OS thread.
+  *
++ * session_id must be non-zero and unique among sessions sharing 'pm'.
++ *
+  * Safe (and useful) to call directly, synchronously, for the single-peer
+  * proof-of-concept: connect to one peer, handshake, wait for unchoke,
+  * download whichever pieces it has, and let piece_manager verify them —
+  * before ever touching threads.
+  */
+ void peer_download_session(Torrent* torrent, PieceManager* pm,
+-    uint32_t peer_ip, uint16_t peer_port, const unsigned char my_peer_id[20]);
++    uint32_t peer_ip, uint16_t peer_port, const unsigned char my_peer_id[20],
++    uint16_t session_id);
+ 
+ /**
+  * @brief Spawns up to MAX_CONCURRENT_PEERS worker threads (one per entry
+diff --git a/include/peer.h b/include/peer.h
+index f9ada60..e638966 100644
+--- a/include/peer.h
++++ b/include/peer.h
+@@ -40,7 +40,9 @@ typedef enum {
+ } MessageID;
+ 
+ /* Standard block size used for piece requests (BEP 3 convention). */
++#ifndef BLOCK_SIZE
+ #define BLOCK_SIZE (16 * 1024)
++#endif
+ 
+ /* Longest a blocking send/recv may stall before the peer is dropped, and
+    longest we wait for one requested block (keep-alives or HAVEs would
+@@ -99,6 +101,7 @@ int peer_recv_handshake(PeerConnection* pc, const unsigned char expected_info_ha
+ int  peer_send_message(PeerConnection* pc, int id, const uint8_t* payload, uint32_t length);
+ int  peer_recv_message(PeerConnection* pc, PeerMessage* out); /* blocking; allocates out->payload */
+ void peer_free_message(PeerMessage* msg);
++int  peer_has_data(PeerConnection* pc); /* 1 if a recv() would not block */
+ 
+ /* --- Convenience senders for the fixed-shape messages --- */
+ int peer_send_keepalive(PeerConnection* pc);
+diff --git a/include/piece_manager.h b/include/piece_manager.h
+index ad7f3c6..117bdf5 100644
+--- a/include/piece_manager.h
++++ b/include/piece_manager.h
+@@ -4,43 +4,75 @@
+ #include <stdint.h>
+ #include "torrent.h"
+ 
+-/* Same value as peer.h's BLOCK_SIZE. Kept as an independent, identical
+-   macro so this header has no hard dependency on peer.h (piece_manager
+-   is used from downloader.c, which pulls both in). */
++/* Same value as peer.h's BLOCK_SIZE; both are guarded so tests can override. */
+ #ifndef BLOCK_SIZE
+ #define BLOCK_SIZE (16 * 1024)
+ #endif
+ 
+-/* --- Cross-platform mutex shim (Windows is the target; POSIX kept so
+-   this module can be built/tested on other platforms too). --- */
++/* --- Mutex + condition variable shim (Windows is the target; POSIX kept
++   so this module can be built/tested elsewhere). --- */
+ #ifdef _WIN32
+ #include <windows.h>
+ typedef CRITICAL_SECTION pm_lock_t;
++typedef CONDITION_VARIABLE pm_cond_t;
+ #define PM_LOCK_INIT(l)    InitializeCriticalSection(l)
+ #define PM_LOCK_DESTROY(l) DeleteCriticalSection(l)
+ #define PM_LOCK(l)         EnterCriticalSection(l)
+ #define PM_UNLOCK(l)       LeaveCriticalSection(l)
++#define PM_COND_INIT(c)    InitializeConditionVariable(c)
++#define PM_COND_DESTROY(c) ((void)(c))
++#define PM_COND_WAKE(c)    WakeAllConditionVariable(c)
+ #else
+ #include <pthread.h>
+ typedef pthread_mutex_t pm_lock_t;
++typedef pthread_cond_t pm_cond_t;
+ #define PM_LOCK_INIT(l)    pthread_mutex_init(l, NULL)
+ #define PM_LOCK_DESTROY(l) pthread_mutex_destroy(l)
+ #define PM_LOCK(l)         pthread_mutex_lock(l)
+ #define PM_UNLOCK(l)       pthread_mutex_unlock(l)
++#define PM_COND_INIT(c)    pthread_cond_init(c, NULL)
++#define PM_COND_DESTROY(c) pthread_cond_destroy(c)
++#define PM_COND_WAKE(c)    pthread_cond_broadcast(c)
+ #endif
+ 
++/*
++ * Ownership is per BLOCK. A "session" is a non-zero id, unique per peer
++ * thread and never reused within a run.
++ *
++ *   FREE --claim--> REQUESTED --store (owner only)--> WRITING --> RECEIVED
++ *   REQUESTED --release_peer--> FREE
++ *   RECEIVED  --piece hash failed--> FREE
++ */
++typedef enum {
++    BLOCK_FREE = 0,
++    BLOCK_REQUESTED,   /* one session has asked its peer for it */
++    BLOCK_WRITING,     /* owner is copying it into file_buffer */
++    BLOCK_RECEIVED
++} BlockState;
++
++typedef struct {
++    uint8_t  state;
++    uint16_t owner;    /* claiming / supplying session; 0 = none */
++} BlockInfo;
++
+ typedef enum {
+-    PIECE_MISSING = 0,     /* nobody is working on it */
+-    PIECE_IN_PROGRESS,     /* exactly one peer thread owns it right now */
+-    PIECE_COMPLETE          /* downloaded, hash-verified, in file_buffer */
++    PIECE_MISSING = 0,  /* no block claimed or received */
++    PIECE_ACTIVE,       /* at least one block claimed or received */
++    PIECE_VERIFYING,    /* all blocks in; one thread is hashing it */
++    PIECE_COMPLETE
+ } PieceState;
+ 
+ typedef struct {
+     PieceState state;
+-    uint32_t   length;         /* this piece's real length (last piece may be short) */
++    uint32_t   length;
+     uint32_t   blocks_total;
++    uint32_t   blocks_free;
+     uint32_t   blocks_have;
+-    uint8_t*   block_have;     /* 1 byte per block, 0/1 */
++    /* Set after a failed hash: one session must supply the whole piece, so
++       a bad peer can be identified. */
++    int        exclusive;
++    uint16_t   exclusive_owner;
++    BlockInfo* blocks;
+ } PieceInfo;
+ 
+ typedef struct {
+@@ -50,69 +82,70 @@ typedef struct {
+     uint32_t   num_pieces;
+     uint32_t   pieces_complete;
+ 
+-    uint32_t*  rarity;   /* count of connected peers known to have each piece */
++    uint32_t*  rarity;   /* connected peers known to have each piece */
+ 
+-    uint8_t*   file_buffer;   /* single contiguous buffer for the whole torrent */
++    uint8_t*   file_buffer;
+     uint64_t   total_length;
+ 
+-    pm_lock_t lock; /* guards: piece state transitions, rarity[], pieces_complete */
++    pm_lock_t lock;      /* guards every field above that changes after create */
++    pm_cond_t work_available;
++    uint64_t  generation; /* bumped whenever waiting threads should look again */
+ } PieceManager;
+ 
+-/**
+- * @brief Allocates the piece table and a single in-memory buffer big enough
+- *        to hold the entire torrent (torrent->length bytes). Each piece
+- *        owns a fixed, non-overlapping byte range within that buffer, so
+- *        once a piece is assigned to exactly one peer thread, that thread
+- *        can write into its slice of the buffer without any locking.
+- */
++typedef enum {
++    CLAIM_OK,    /* a block was claimed: request it */
++    CLAIM_WAIT,  /* this peer has pieces we still need, all claimed for now */
++    CLAIM_NONE   /* this peer has nothing left that we need */
++} ClaimResult;
++
++typedef struct {
++    uint32_t piece;
++    uint32_t begin;
++    uint32_t length;
++    uint64_t generation; /* for piece_manager_wait() after CLAIM_WAIT */
++} BlockRequest;
++
++typedef enum {
++    STORE_BAD_SHARED = -2, /* piece failed SHA1; several sessions contributed */
++    STORE_BAD_SOLE   = -1, /* piece failed SHA1; this session supplied all of it */
++    STORE_REJECTED   = 0,  /* not claimed by this session, or wrong offset/length */
++    STORE_OK         = 1,
++    STORE_COMPLETE   = 2
++} StoreResult;
++
+ PieceManager* piece_manager_create(Torrent* torrent);
++/* Call only after every thread using the manager has been joined. */
+ void piece_manager_destroy(PieceManager* pm);
+ 
+-/* Bump/undo rarity counts from a peer's bitfield (call on BITFIELD receipt
+-   and again on disconnect, so rarest-first selection stays accurate). */
++/* Rarity bookkeeping: add on BITFIELD, add_have on a new HAVE, and remove
++   the peer's final bitfield on disconnect. */
+ void piece_manager_add_peer_bitfield(PieceManager* pm, const uint8_t* bitfield, uint32_t bitfield_len);
+ void piece_manager_remove_peer_bitfield(PieceManager* pm, const uint8_t* bitfield, uint32_t bitfield_len);
++void piece_manager_add_have(PieceManager* pm, uint32_t piece_index);
+ 
+ /**
+- * @brief Picks the rarest PIECE_MISSING piece that the given peer's
+- *        bitfield claims to have, and atomically marks it PIECE_IN_PROGRESS
+- *        so no other thread will pick it up. Returns -1 if this peer has
+- *        nothing left that we still need.
++ * @brief Atomically claims one free block that this peer can supply.
++ *        Partly downloaded pieces are preferred (rarest first), then the
++ *        rarest untouched piece.
+  */
+-int piece_manager_select_piece(PieceManager* pm, const uint8_t* peer_bitfield, uint32_t bitfield_len);
++ClaimResult piece_manager_claim_block(PieceManager* pm, uint16_t session,
++    const uint8_t* peer_bitfield, uint32_t bitfield_len, BlockRequest* out);
+ 
+ /**
+- * @brief Returns the next not-yet-received block (offset,length) within a
+- *        piece, or 0 if every block has already been stored. Only ever
+- *        call this for a piece your thread currently owns (PIECE_IN_PROGRESS
+- *        under your ownership) — there's no locking here because a piece
+- *        is only ever touched by the single thread that owns it.
+- *        No request pipelining in this basic model: request one block,
+- *        wait for it to arrive (store_block), then ask for the next.
++ * @brief Stores a block this session claimed. The copy and the SHA1 check
++ *        run outside the lock; the block and piece states keep them exclusive.
+  */
+-int piece_manager_next_block(PieceManager* pm, uint32_t piece_index, uint32_t* begin_out, uint32_t* length_out);
++StoreResult piece_manager_store_block(PieceManager* pm, uint16_t session,
++    uint32_t piece_index, uint32_t begin, const uint8_t* data, uint32_t length);
+ 
+-/**
+- * @brief Copies a received block into file_buffer at its absolute offset.
+- *        When the last block of a piece arrives, the whole piece is
+- *        SHA1-verified against torrent->pieces[index].hash.
+- * @return  1  block stored, piece still incomplete
+- *          2  block stored, piece now complete AND verified
+- *         -1  piece completed but failed hash verification (reset to
+- *             PIECE_MISSING for re-download by someone else)
+- *          0  bad piece_index/begin/length (should not happen with a
+- *             well-behaved peer)
+- */
+-int piece_manager_store_block(PieceManager* pm, uint32_t piece_index, uint32_t begin,
+-    const uint8_t* data, uint32_t length);
++/* Frees the session's unreceived blocks. Call when a session ends. */
++void piece_manager_release_peer(PieceManager* pm, uint16_t session);
++
++/* Blocks until the generation moves past 'seen' or timeout_ms elapses. */
++void piece_manager_wait(PieceManager* pm, uint64_t seen, uint32_t timeout_ms);
+ 
+ int piece_manager_is_piece_complete(PieceManager* pm, uint32_t piece_index);
+ int piece_manager_all_complete(PieceManager* pm);
+ uint32_t piece_manager_pieces_remaining(PieceManager* pm);
+ 
+-/* Call when a peer thread dies/disconnects mid-piece, so the piece goes
+-   back to PIECE_MISSING and someone else can pick it up. Safe to call
+-   even if the piece already completed (no-op in that case). */
+-void piece_manager_release_piece(PieceManager* pm, uint32_t piece_index);
+-
+ #endif
+diff --git a/src/downloader.c b/src/downloader.c
+index 038ce0f..682e9f4 100644
+--- a/src/downloader.c
++++ b/src/downloader.c
+@@ -4,16 +4,13 @@
+  *
+  *   1. peer_download_session() — everything needed for ONE peer:
+  *      connect -> handshake -> read bitfield/have until unchoked ->
+- *      loop { pick rarest piece this peer has -> request its blocks
+- *      one at a time -> hand each to piece_manager }. This is the
+- *      "single-peer, single-piece PoC" logic, and it's exactly what
+- *      each thread below runs — nothing peer-specific lives outside it.
++ *      loop { claim one block -> request it -> hand it to piece_manager }.
++ *      This is exactly what each thread below runs — nothing peer-specific lives outside it.
+  *
+  *   2. start_download() — spins up one Windows thread per peer (capped
+  *      at MAX_CONCURRENT_PEERS), all hammering the same PieceManager.
+- *      Pieces are the unit of ownership (see piece_manager.h), so no
+- *      two threads ever write overlapping bytes of file_buffer and no
+- *      locking is needed on the hot path.
++ *      Blocks are the unit of ownership (see piece_manager.h), so several
++ *      peers can fill one piece and no two threads write the same bytes.
+  *
+  * No pipelining and no WSAPoll yet on purpose — one block requested at a
+  * time, one blocking recv() per thread. Good enough for correctness first;
+@@ -48,15 +45,64 @@ static uint32_t count_set_bits(const uint8_t* data, uint32_t len) {
+     return count;
+ }
+ 
++static uint32_t read_u32(const uint8_t* p) {
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++           ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
++}
++
++/* Applies a BITFIELD / HAVE / CHOKE / UNCHOKE message to the connection,
++   keeping the manager's rarity counts in step with pc->bitfield. */
++static void handle_state_message(PeerConnection* pc, PieceManager* pm,
++    const PeerMessage* msg, int* registered) {
++
++    switch (msg->id) {
++        case MSG_BITFIELD:
++            if (*registered)
++                piece_manager_remove_peer_bitfield(pm, pc->bitfield, pc->bitfield_len);
++            peer_set_bitfield(pc, msg->payload, msg->length);
++            piece_manager_add_peer_bitfield(pm, pc->bitfield, pc->bitfield_len);
++            *registered = 1;
++            log_msg(LOG_INFO, pc->ip, pc->port, "bitfield received: has %u/%u pieces",
++                count_set_bits(pc->bitfield, pc->bitfield_len), pm->num_pieces);
++            break;
++
++        case MSG_HAVE:
++            if (msg->length >= 4) {
++                uint32_t idx = read_u32(msg->payload);
++
++                if (idx < pm->num_pieces && !peer_has_piece(pc, idx)) {
++                    peer_mark_have(pc, idx);
++
++                    if (peer_has_piece(pc, idx)) {
++                        piece_manager_add_have(pm, idx);
++                        *registered = 1;
++                    }
++                }
++                log_msg(LOG_DEBUG, pc->ip, pc->port, "have piece %u", idx);
++            }
++            break;
++
++        case MSG_CHOKE:
++            pc->peer_choking = 1;
++            log_msg(LOG_DEBUG, pc->ip, pc->port, "choked");
++            break;
++
++        case MSG_UNCHOKE:
++            pc->peer_choking = 0;
++            log_msg(LOG_INFO, pc->ip, pc->port, "unchoked — ready to download");
++            break;
++
++        default:
++            /* keep-alive, and requests from peers we don't upload to */
++            break;
++    }
++}
++
+ /**
+- * @brief Drains messages until either we're unchoked (ready to download)
+- *        or the connection dies. Along the way it registers the peer's
+- *        bitfield/have announcements with the piece manager, and answers
+- *        BITFIELD/HAVE by (re)declaring interest whenever we're not
+- *        already interested.
++ * @brief Drains messages until we're unchoked or the connection dies.
+  * @return 1 if unchoked and ready, 0 on any failure/EOF.
+  */
+-static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* bitfield_registered) {
++static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* registered) {
+     while (1) {
+         PeerMessage msg;
+ 
+@@ -65,44 +111,7 @@ static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* bitfie
+             return 0;
+         }
+ 
+-        switch (msg.id) {
+-            case MSG_KEEPALIVE:
+-                log_msg(LOG_DEBUG, pc->ip, pc->port, "keep-alive");
+-                break;
+-
+-            case MSG_BITFIELD:
+-                peer_set_bitfield(pc, msg.payload, msg.length);
+-                piece_manager_add_peer_bitfield(pm, pc->bitfield, pc->bitfield_len);
+-                *bitfield_registered = 1;
+-                log_msg(LOG_INFO, pc->ip, pc->port, "bitfield received: has %u/%u pieces",
+-                    count_set_bits(pc->bitfield, pc->bitfield_len), pm->num_pieces);
+-                break;
+-
+-            case MSG_HAVE:
+-                if (msg.length >= 4) {
+-                    uint32_t idx = ((uint32_t)msg.payload[0] << 24) | ((uint32_t)msg.payload[1] << 16) |
+-                                   ((uint32_t)msg.payload[2] << 8)  |  (uint32_t)msg.payload[3];
+-                    peer_mark_have(pc, idx);
+-                    log_msg(LOG_DEBUG, pc->ip, pc->port, "have piece %u", idx);
+-                }
+-                break;
+-
+-            case MSG_CHOKE:
+-                pc->peer_choking = 1;
+-                log_msg(LOG_DEBUG, pc->ip, pc->port, "choked");
+-                break;
+-
+-            case MSG_UNCHOKE:
+-                pc->peer_choking = 0;
+-                log_msg(LOG_INFO, pc->ip, pc->port, "unchoked — ready to download");
+-                break;
+-
+-            default:
+-                /* interested/not-interested/request/piece/cancel from a
+-                   peer we haven't uploaded to yet — nothing to do here */
+-                break;
+-        }
+-
++        handle_state_message(pc, pm, &msg, registered);
+         peer_free_message(&msg);
+ 
+         if (!pc->am_interested) {
+@@ -115,111 +124,101 @@ static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* bitfie
+     }
+ }
+ 
+-/**
+- * @brief Requests every remaining block of 'piece_index' one at a time,
+- *        storing each as it arrives. Bails out (returning 0) on choke or
+- *        any I/O failure.
+- * @return 1 piece complete; 0 failed and the caller still owns the piece,
+- *         so it must release it; -1 failed hash verification, where the
+- *         piece manager has already released it (releasing again could
+- *         free another thread's claim).
+- */
+-static int download_piece(PeerConnection* pc, PieceManager* pm, uint32_t piece_index) {
+-    uint32_t begin, length;
+-
+-    while (piece_manager_next_block(pm, piece_index, &begin, &length)) {
+-
+-        log_msg(LOG_DEBUG, pc->ip, pc->port, "requesting piece %u block @%u (%u bytes)",
+-            piece_index, begin, length);
++/* Processes whatever arrived while this thread was waiting for work, so a
++   queued CHOKE/UNCHOKE pair isn't mistaken for a choke of the next request. */
++static int drain_messages(PeerConnection* pc, PieceManager* pm, int* registered) {
++    while (peer_has_data(pc)) {
++        PeerMessage msg;
+ 
+-        if (!peer_send_request(pc, piece_index, begin, length)) {
+-            log_msg(LOG_WARN, pc->ip, pc->port, "failed to send request for piece %u @%u — connection lost",
+-                piece_index, begin);
++        if (!peer_recv_message(pc, &msg))
+             return 0;
+-        }
+ 
+-        int got_this_block = 0;
+-        time_t requested_at = time(NULL);
++        handle_state_message(pc, pm, &msg, registered);
++        peer_free_message(&msg);
++    }
+ 
+-        while (!got_this_block) {
+-            PeerMessage msg;
++    return 1;
++}
+ 
+-            if (difftime(time(NULL), requested_at) > PEER_IO_TIMEOUT_SEC) {
+-                log_msg(LOG_WARN, pc->ip, pc->port,
+-                    "timed out waiting for piece %u block @%u", piece_index, begin);
+-                return 0;
+-            }
++/**
++ * @brief Requests one claimed block and waits for it.
++ * @return 1 if stored (the session may continue), 0 if the session must end.
++ *         The caller releases any block still claimed.
++ */
++static int download_block(PeerConnection* pc, PieceManager* pm, uint16_t session,
++    const BlockRequest* req, int* registered, uint32_t* pieces_completed) {
+ 
+-            if (!peer_recv_message(pc, &msg)) {
+-                log_msg(LOG_WARN, pc->ip, pc->port,
+-                    "connection lost waiting for piece %u block @%u", piece_index, begin);
+-                return 0;
+-            }
++    log_msg(LOG_DEBUG, pc->ip, pc->port, "requesting piece %u block @%u (%u bytes)",
++        req->piece, req->begin, req->length);
+ 
+-            if (msg.id == MSG_PIECE && msg.length >= 8) {
+-                uint32_t r_index = ((uint32_t)msg.payload[0] << 24) | ((uint32_t)msg.payload[1] << 16) |
+-                                    ((uint32_t)msg.payload[2] << 8)  |  (uint32_t)msg.payload[3];
+-                uint32_t r_begin = ((uint32_t)msg.payload[4] << 24) | ((uint32_t)msg.payload[5] << 16) |
+-                                    ((uint32_t)msg.payload[6] << 8)  |  (uint32_t)msg.payload[7];
++    if (!peer_send_request(pc, req->piece, req->begin, req->length)) {
++        log_msg(LOG_WARN, pc->ip, pc->port, "failed to send request for piece %u @%u — connection lost",
++            req->piece, req->begin);
++        return 0;
++    }
+ 
+-                if (r_index == piece_index && r_begin == begin) {
+-                    int rc = piece_manager_store_block(pm, piece_index, r_begin,
+-                        msg.payload + 8, msg.length - 8);
++    time_t requested_at = time(NULL);
+ 
+-                    peer_free_message(&msg);
++    while (difftime(time(NULL), requested_at) <= PEER_IO_TIMEOUT_SEC) {
++        PeerMessage msg;
+ 
+-                    if (rc == -1) {
+-                        log_msg(LOG_WARN, pc->ip, pc->port,
+-                            "piece %u FAILED SHA1 verification — discarding, will retry from another peer",
+-                            piece_index);
+-                        return -1;
+-                    }
++        if (!peer_recv_message(pc, &msg)) {
++            log_msg(LOG_WARN, pc->ip, pc->port,
++                "connection lost waiting for piece %u block @%u", req->piece, req->begin);
++            return 0;
++        }
+ 
+-                    if (rc == 0) {
+-                        log_msg(LOG_ERROR, pc->ip, pc->port,
+-                            "piece %u block @%u rejected by piece manager (bad begin/length)",
+-                            piece_index, begin);
+-                        return 0;
+-                    }
++        if (msg.id == MSG_PIECE && msg.length >= 8 &&
++            read_u32(msg.payload) == req->piece && read_u32(msg.payload + 4) == req->begin) {
+ 
+-                    if (rc == 2)
+-                        log_msg(LOG_INFO, pc->ip, pc->port, "piece %u COMPLETE and verified (SHA1 OK)", piece_index);
+-                    else
+-                        log_msg(LOG_DEBUG, pc->ip, pc->port, "received piece %u block @%u", piece_index, begin);
++            StoreResult rc = piece_manager_store_block(pm, session, req->piece, req->begin,
++                msg.payload + 8, msg.length - 8);
+ 
+-                    got_this_block = 1;
+-                    continue;
+-                }
++            peer_free_message(&msg);
+ 
+-                log_msg(LOG_DEBUG, pc->ip, pc->port,
+-                    "ignoring stale/mismatched block (got piece %u @%u, expected piece %u @%u)",
+-                    r_index, r_begin, piece_index, begin);
+-            }
+-            else if (msg.id == MSG_CHOKE) {
+-                pc->peer_choking = 1;
+-                log_msg(LOG_WARN, pc->ip, pc->port, "choked mid-piece %u — aborting this piece", piece_index);
+-                peer_free_message(&msg);
+-                return 0;
++            switch (rc) {
++                case STORE_COMPLETE:
++                    (*pieces_completed)++;
++                    log_msg(LOG_INFO, pc->ip, pc->port,
++                        "piece %u COMPLETE and verified (SHA1 OK)", req->piece);
++                    return 1;
++                case STORE_OK:
++                    return 1;
++                case STORE_BAD_SHARED:
++                    log_msg(LOG_WARN, pc->ip, pc->port,
++                        "piece %u FAILED SHA1 (several contributors) — retrying from one peer", req->piece);
++                    return 1;
++                case STORE_BAD_SOLE:
++                    log_msg(LOG_WARN, pc->ip, pc->port,
++                        "piece %u FAILED SHA1, all from this peer — dropping it", req->piece);
++                    return 0;
++                default:
++                    log_msg(LOG_ERROR, pc->ip, pc->port,
++                        "piece %u block @%u rejected (bad length)", req->piece, req->begin);
++                    return 0;
+             }
+-            else if (msg.id == MSG_HAVE && msg.length >= 4) {
+-                uint32_t idx = ((uint32_t)msg.payload[0] << 24) | ((uint32_t)msg.payload[1] << 16) |
+-                               ((uint32_t)msg.payload[2] << 8)  |  (uint32_t)msg.payload[3];
+-                peer_mark_have(pc, idx);
+-            }
+-            /* anything else (keep-alive, requests from them, etc.) — ignore */
++        }
+ 
+-            peer_free_message(&msg);
++        handle_state_message(pc, pm, &msg, registered);
++        peer_free_message(&msg);
++
++        if (pc->peer_choking) {
++            log_msg(LOG_WARN, pc->ip, pc->port, "choked mid-piece %u — ending session", req->piece);
++            return 0;
+         }
+     }
+ 
+-    return 1;
++    log_msg(LOG_WARN, pc->ip, pc->port, "timed out waiting for piece %u block @%u",
++        req->piece, req->begin);
++    return 0;
+ }
+ 
+ void peer_download_session(Torrent* torrent, PieceManager* pm,
+-    uint32_t peer_ip, uint16_t peer_port, const unsigned char my_peer_id[20]) {
++    uint32_t peer_ip, uint16_t peer_port, const unsigned char my_peer_id[20],
++    uint16_t session_id) {
+ 
+     PeerConnection pc;
+-    uint32_t pieces_downloaded = 0;
++    uint32_t pieces_completed = 0;
+ 
+     log_msg(LOG_INFO, peer_ip, peer_port, "session starting");
+ 
+@@ -241,40 +240,44 @@ void peer_download_session(Torrent* torrent, PieceManager* pm,
+         return;
+     }
+ 
+-    int bitfield_registered = 0;
++    int registered = 0;
+ 
+-    if (!wait_until_unchoked(&pc, pm, &bitfield_registered))
++    if (!wait_until_unchoked(&pc, pm, &registered))
+         goto cleanup;
+ 
+     while (1) {
+-        int piece_index = piece_manager_select_piece(pm, pc.bitfield, pc.bitfield_len);
++        BlockRequest req;
++        ClaimResult claim = piece_manager_claim_block(pm, session_id,
++            pc.bitfield, pc.bitfield_len, &req);
+ 
+-        if (piece_index < 0) {
++        if (claim == CLAIM_NONE) {
+             log_msg(LOG_INFO, pc.ip, pc.port, "no more needed pieces from this peer — ending session");
+-            break; /* this peer has nothing left that we still need */
++            break;
+         }
+ 
+-        log_msg(LOG_DEBUG, pc.ip, pc.port, "selected piece %d (rarest-first)", piece_index);
++        if (claim == CLAIM_WAIT) {
++            /* Others hold every block we could fetch; one may be released. */
++            piece_manager_wait(pm, req.generation, 1000);
+ 
+-        int rc = download_piece(&pc, pm, (uint32_t)piece_index);
+-
+-        if (rc != 1) {
+-            if (rc == 0)
+-                piece_manager_release_piece(pm, (uint32_t)piece_index);
+-            break; /* connection is bad (or we got choked) — stop this peer */
++            if (!drain_messages(&pc, pm, &registered))
++                break;
++            if (pc.peer_choking && !wait_until_unchoked(&pc, pm, &registered))
++                break;
++            continue;
+         }
+ 
+-        /* download_piece() only returns success once piece_manager has
+-           already verified the piece's SHA1 and marked it COMPLETE. */
+-        pieces_downloaded++;
++        if (!download_block(&pc, pm, session_id, &req, &registered, &pieces_completed))
++            break;
+     }
+ 
+ cleanup:
+-    if (bitfield_registered)
++    piece_manager_release_peer(pm, session_id);
++
++    if (registered)
+         piece_manager_remove_peer_bitfield(pm, pc.bitfield, pc.bitfield_len);
+ 
+-    log_msg(LOG_INFO, peer_ip, peer_port, "session ended: %u piece(s) downloaded, %u/%u total complete",
+-        pieces_downloaded, pm->num_pieces - piece_manager_pieces_remaining(pm), pm->num_pieces);
++    log_msg(LOG_INFO, peer_ip, peer_port, "session ended: completed %u piece(s), %u/%u total complete",
++        pieces_completed, pm->num_pieces - piece_manager_pieces_remaining(pm), pm->num_pieces);
+ 
+     peer_close(&pc);
+ }
+@@ -287,12 +290,14 @@ typedef struct {
+     uint32_t peer_ip;
+     uint16_t peer_port;
+     unsigned char my_peer_id[20];
++    uint16_t session_id;
+ } PeerThreadArgs;
+ 
+ static DWORD WINAPI peer_thread_entry(LPVOID arg) {
+     PeerThreadArgs* args = (PeerThreadArgs*)arg;
+ 
+-    peer_download_session(args->torrent, args->pm, args->peer_ip, args->peer_port, args->my_peer_id);
++    peer_download_session(args->torrent, args->pm, args->peer_ip, args->peer_port, args->my_peer_id,
++        args->session_id);
+ 
+     free(args);
+     return 0;
+@@ -329,6 +334,7 @@ int start_download(Torrent* torrent, PieceManager* pm, const Peer* peers,
+         args->peer_ip = peers[i].ip;
+         args->peer_port = ntohs(peers[i].port); /* compact format is network-order */
+         memcpy(args->my_peer_id, my_peer_id, 20);
++        args->session_id = (uint16_t)(i + 1);
+ 
+         HANDLE h = CreateThread(NULL, 0, peer_thread_entry, args, 0, NULL);
+ 
+@@ -371,7 +377,8 @@ int start_download(Torrent* torrent, PieceManager* pm, const Peer* peers,
+         count = MAX_CONCURRENT_PEERS;
+ 
+     for (uint64_t i = 0; i < count; i++) {
+-        peer_download_session(torrent, pm, peers[i].ip, ntohs(peers[i].port), my_peer_id);
++        peer_download_session(torrent, pm, peers[i].ip, ntohs(peers[i].port), my_peer_id,
++            (uint16_t)(i + 1));
+ 
+         if (piece_manager_all_complete(pm))
+             break;
+diff --git a/src/peer.c b/src/peer.c
+index aa9672f..9756206 100644
+--- a/src/peer.c
++++ b/src/peer.c
+@@ -329,6 +329,16 @@ int peer_recv_message(PeerConnection* pc, PeerMessage* out) {
+     return 1;
+ }
+ 
++int peer_has_data(PeerConnection* pc) {
++    fd_set readfds;
++    FD_ZERO(&readfds);
++    FD_SET(pc->sock, &readfds);
++
++    struct timeval tv = { 0, 0 };
++
++    return select((int)pc->sock + 1, &readfds, NULL, NULL, &tv) > 0;
++}
++
+ void peer_free_message(PeerMessage* msg) {
+     if (!msg)
+         return;
+diff --git a/src/piece_manager.c b/src/piece_manager.c
+index 1ab164d..f5d8f0d 100644
+--- a/src/piece_manager.c
++++ b/src/piece_manager.c
+@@ -1,14 +1,15 @@
+ /**
+  * @brief : Shared download state, handed to every peer thread.
+  *
+- * Design: each piece is owned by at most one thread at a time
+- * (PIECE_IN_PROGRESS). Because piece N's bytes always land in the fixed
+- * range [N*piece_length, N*piece_length + piece_length) of file_buffer,
+- * and only its owning thread ever writes there, block-level writes need
+- * no locking at all — only the small bits of *bookkeeping* shared across
+- * threads (piece state, rarity[], pieces_complete) go through pm->lock.
++ * Design: ownership is per block (see piece_manager.h). pm->lock guards all
++ * claim and state transitions. Two slow operations run without it:
++ *   - copying a block: its WRITING state means only one thread touches
++ *     that byte range;
++ *   - hashing a piece: in VERIFYING no block can be claimed or written.
+  */
+ 
++#include <time.h>
++
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -32,6 +33,7 @@ PieceManager* piece_manager_create(Torrent* torrent) {
+     /* Initialise the lock first so destroy() can always safely tear it
+        down, regardless of which allocation below might fail. */
+     PM_LOCK_INIT(&pm->lock);
++    PM_COND_INIT(&pm->work_available);
+ 
+     pm->pieces = calloc(pm->num_pieces, sizeof(PieceInfo));
+     pm->rarity = calloc(pm->num_pieces, sizeof(uint32_t));
+@@ -52,10 +54,11 @@ PieceManager* piece_manager_create(Torrent* torrent) {
+ 
+         pm->pieces[i].length = (uint32_t)piece_len;
+         pm->pieces[i].blocks_total = (uint32_t)((piece_len + BLOCK_SIZE - 1) / BLOCK_SIZE);
+-        pm->pieces[i].block_have = calloc(pm->pieces[i].blocks_total, 1);
++        pm->pieces[i].blocks_free = pm->pieces[i].blocks_total;
++        pm->pieces[i].blocks = calloc(pm->pieces[i].blocks_total, sizeof(BlockInfo));
+         pm->pieces[i].state = PIECE_MISSING;
+ 
+-        if (!pm->pieces[i].block_have) {
++        if (!pm->pieces[i].blocks) {
+             piece_manager_destroy(pm);
+             return NULL;
+         }
+@@ -70,13 +73,14 @@ void piece_manager_destroy(PieceManager* pm) {
+ 
+     if (pm->pieces) {
+         for (uint32_t i = 0; i < pm->num_pieces; i++)
+-            free(pm->pieces[i].block_have);
++            free(pm->pieces[i].blocks);
+         free(pm->pieces);
+     }
+ 
+     free(pm->rarity);
+     free(pm->file_buffer);
+ 
++    PM_COND_DESTROY(&pm->work_available);
+     PM_LOCK_DESTROY(&pm->lock);
+ 
+     free(pm);
+@@ -120,124 +124,230 @@ void piece_manager_remove_peer_bitfield(PieceManager* pm, const uint8_t* bitfiel
+     PM_UNLOCK(&pm->lock);
+ }
+ 
+-int piece_manager_select_piece(PieceManager* pm, const uint8_t* peer_bitfield, uint32_t bitfield_len) {
+-    if (!pm || !peer_bitfield)
+-        return -1;
++void piece_manager_add_have(PieceManager* pm, uint32_t piece_index) {
++    if (!pm || piece_index >= pm->num_pieces)
++        return;
++
++    PM_LOCK(&pm->lock);
++    pm->rarity[piece_index]++;
++    PM_UNLOCK(&pm->lock);
++}
++
++/* Wakes every waiting thread. Caller holds the lock. */
++static void signal_work(PieceManager* pm) {
++    pm->generation++;
++    PM_COND_WAKE(&pm->work_available);
++}
++
++/* Discards everything known about a piece's blocks. Caller holds the lock. */
++static void reset_piece(PieceInfo* pi) {
++    memset(pi->blocks, 0, pi->blocks_total * sizeof(BlockInfo));
++    pi->blocks_free = pi->blocks_total;
++    pi->blocks_have = 0;
++    pi->exclusive_owner = 0;
++    pi->state = PIECE_MISSING;
++}
+ 
+-    int best = -1;
+-    uint32_t best_rarity = 0xFFFFFFFFu;
++/* The exact size of the block starting at 'begin' (the last may be short). */
++static uint32_t block_length(const PieceInfo* pi, uint32_t begin) {
++    uint32_t left = pi->length - begin;
++    return left < BLOCK_SIZE ? left : BLOCK_SIZE;
++}
++
++ClaimResult piece_manager_claim_block(PieceManager* pm, uint16_t session,
++    const uint8_t* peer_bitfield, uint32_t bitfield_len, BlockRequest* out) {
++
++    if (!pm || !peer_bitfield || !out || session == 0)
++        return CLAIM_NONE;
++
++    int active = -1, fresh = -1, needed = 0;
+ 
+     PM_LOCK(&pm->lock);
+ 
+     for (uint32_t i = 0; i < pm->num_pieces; i++) {
+-        if (pm->pieces[i].state != PIECE_MISSING)
+-            continue;
+-
++        PieceInfo* pi = &pm->pieces[i];
+         uint32_t byte_i = i / 8;
+ 
+-        if (byte_i >= bitfield_len)
++        if (pi->state == PIECE_COMPLETE || byte_i >= bitfield_len ||
++            !((peer_bitfield[byte_i] >> (7 - (i % 8))) & 1))
+             continue;
+ 
+-        int peer_has = (peer_bitfield[byte_i] >> (7 - (i % 8))) & 1;
++        needed = 1;
+ 
+-        if (!peer_has)
+-            continue;
+-
+-        if (pm->rarity[i] < best_rarity) {
+-            best_rarity = pm->rarity[i];
+-            best = (int)i;
++        if (pi->state == PIECE_MISSING) {
++            if (fresh < 0 || pm->rarity[i] < pm->rarity[fresh])
++                fresh = (int)i;
++        }
++        else if (pi->state == PIECE_ACTIVE && pi->blocks_free > 0 &&
++            (!pi->exclusive || pi->exclusive_owner == 0 || pi->exclusive_owner == session)) {
++            if (active < 0 || pm->rarity[i] < pm->rarity[active])
++                active = (int)i;
+         }
+     }
+ 
+-    if (best >= 0)
+-        pm->pieces[best].state = PIECE_IN_PROGRESS;
++    int best = active >= 0 ? active : fresh;
++    ClaimResult result = needed ? CLAIM_WAIT : CLAIM_NONE;
+ 
+-    PM_UNLOCK(&pm->lock);
++    out->generation = pm->generation;
+ 
+-    return best;
+-}
++    if (best >= 0) {
++        PieceInfo* pi = &pm->pieces[best];
+ 
+-int piece_manager_next_block(PieceManager* pm, uint32_t piece_index, uint32_t* begin_out, uint32_t* length_out) {
+-    if (!pm || piece_index >= pm->num_pieces)
+-        return 0;
+-
+-    PieceInfo* pi = &pm->pieces[piece_index];
+-
+-    for (uint32_t b = 0; b < pi->blocks_total; b++) {
+-        if (pi->block_have[b])
+-            continue;
++        for (uint32_t b = 0; b < pi->blocks_total; b++) {
++            if (pi->blocks[b].state != BLOCK_FREE)
++                continue;
+ 
+-        uint32_t begin = b * BLOCK_SIZE;
+-        uint32_t length = BLOCK_SIZE;
++            pi->blocks[b].state = BLOCK_REQUESTED;
++            pi->blocks[b].owner = session;
++            pi->blocks_free--;
++            pi->state = PIECE_ACTIVE;
+ 
+-        if (begin + length > pi->length)
+-            length = pi->length - begin;
++            if (pi->exclusive)
++                pi->exclusive_owner = session;
+ 
+-        *begin_out = begin;
+-        *length_out = length;
+-        return 1;
++            out->piece = (uint32_t)best;
++            out->begin = b * BLOCK_SIZE;
++            out->length = block_length(pi, out->begin);
++            result = CLAIM_OK;
++            break;
++        }
+     }
+ 
+-    return 0;
++    PM_UNLOCK(&pm->lock);
++
++    return result;
+ }
+ 
+-int piece_manager_store_block(PieceManager* pm, uint32_t piece_index, uint32_t begin,
+-    const uint8_t* data, uint32_t length) {
++StoreResult piece_manager_store_block(PieceManager* pm, uint16_t session,
++    uint32_t piece_index, uint32_t begin, const uint8_t* data, uint32_t length) {
+ 
+-    if (!pm || piece_index >= pm->num_pieces || !data)
+-        return 0;
++    if (!pm || !data || session == 0 || piece_index >= pm->num_pieces)
++        return STORE_REJECTED;
+ 
+     PieceInfo* pi = &pm->pieces[piece_index];
+ 
+-    if (begin >= pi->length || (uint64_t)begin + length > pi->length)
+-        return 0;
+-
+-    uint32_t block_index = begin / BLOCK_SIZE;
+-
+-    if (block_index >= pi->blocks_total)
+-        return 0;
++    /* A short or long block would leave a gap or overwrite a neighbour
++       that another thread may be writing. */
++    if (begin >= pi->length || begin % BLOCK_SIZE != 0 || length != block_length(pi, begin))
++        return STORE_REJECTED;
+ 
+     uint64_t piece_offset = (uint64_t)piece_index * pm->torrent->piece_length;
+     uint64_t abs_offset = piece_offset + begin;
+ 
+     if (abs_offset + length > pm->total_length)
+-        return 0;
++        return STORE_REJECTED;
++
++    BlockInfo* block = &pi->blocks[begin / BLOCK_SIZE];
++
++    PM_LOCK(&pm->lock);
++    if (block->state != BLOCK_REQUESTED || block->owner != session) {
++        PM_UNLOCK(&pm->lock);
++        return STORE_REJECTED;
++    }
++    block->state = BLOCK_WRITING;
++    PM_UNLOCK(&pm->lock);
+ 
+-    /* No lock needed: piece_index is owned by exactly one thread while
+-       IN_PROGRESS, and [abs_offset, abs_offset+length) is unique to this
+-       block, so no two threads ever touch overlapping bytes. */
+     memcpy(pm->file_buffer + abs_offset, data, length);
+ 
+-    if (!pi->block_have[block_index]) {
+-        pi->block_have[block_index] = 1;
+-        pi->blocks_have++;
++    PM_LOCK(&pm->lock);
++    block->state = BLOCK_RECEIVED;
++    pi->blocks_have++;
++
++    if (pi->blocks_have < pi->blocks_total) {
++        PM_UNLOCK(&pm->lock);
++        return STORE_OK;
+     }
+ 
+-    if (pi->blocks_have < pi->blocks_total)
+-        return 1; /* piece still incomplete */
++    pi->state = PIECE_VERIFYING; /* only the thread storing the last block gets here */
++    PM_UNLOCK(&pm->lock);
+ 
+-    /* All blocks in — verify against the SHA1 recorded in the .torrent. */
+     unsigned char digest[20];
+     sha1_digest(pm->file_buffer + piece_offset, pi->length, digest);
++    int ok = memcmp(digest, pm->torrent->pieces[piece_index].hash, 20) == 0;
+ 
+-    if (memcmp(digest, pm->torrent->pieces[piece_index].hash, 20) != 0) {
+-        /* corrupt piece — wipe progress and let someone else retry it */
+-        memset(pi->block_have, 0, pi->blocks_total);
+-        pi->blocks_have = 0;
++    StoreResult result = STORE_COMPLETE;
+ 
+-        PM_LOCK(&pm->lock);
+-        pi->state = PIECE_MISSING;
+-        PM_UNLOCK(&pm->lock);
++    PM_LOCK(&pm->lock);
++    if (ok) {
++        pi->state = PIECE_COMPLETE;
++        pm->pieces_complete++;
++    }
++    else {
++        result = STORE_BAD_SOLE;
++
++        for (uint32_t b = 0; b < pi->blocks_total; b++)
++            if (pi->blocks[b].owner != session)
++                result = STORE_BAD_SHARED;
+ 
+-        return -1;
++        reset_piece(pi);
++        pi->exclusive = 1;
+     }
++    signal_work(pm);
++    PM_UNLOCK(&pm->lock);
++
++    return result;
++}
++
++void piece_manager_release_peer(PieceManager* pm, uint16_t session) {
++    if (!pm || session == 0)
++        return;
+ 
+     PM_LOCK(&pm->lock);
+-    pi->state = PIECE_COMPLETE;
+-    pm->pieces_complete++;
++
++    for (uint32_t i = 0; i < pm->num_pieces; i++) {
++        PieceInfo* pi = &pm->pieces[i];
++
++        if (pi->state != PIECE_ACTIVE)
++            continue;
++
++        /* An exclusive piece must come from one source: start it over. */
++        if (pi->exclusive_owner == session) {
++            reset_piece(pi);
++            continue;
++        }
++
++        for (uint32_t b = 0; b < pi->blocks_total; b++) {
++            if (pi->blocks[b].state == BLOCK_REQUESTED && pi->blocks[b].owner == session) {
++                pi->blocks[b].state = BLOCK_FREE;
++                pi->blocks[b].owner = 0;
++                pi->blocks_free++;
++            }
++        }
++
++        if (pi->blocks_free == pi->blocks_total)
++            pi->state = PIECE_MISSING;
++    }
++
++    signal_work(pm);
+     PM_UNLOCK(&pm->lock);
++}
+ 
+-    return 2;
++void piece_manager_wait(PieceManager* pm, uint64_t seen, uint32_t timeout_ms) {
++    if (!pm)
++        return;
++
++#ifndef _WIN32
++    struct timespec until;
++    clock_gettime(CLOCK_REALTIME, &until);
++    until.tv_sec += timeout_ms / 1000;
++    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
++    if (until.tv_nsec >= 1000000000L) {
++        until.tv_sec++;
++        until.tv_nsec -= 1000000000L;
++    }
++#endif
++
++    PM_LOCK(&pm->lock);
++    while (pm->generation == seen) {
++#ifdef _WIN32
++        if (!SleepConditionVariableCS(&pm->work_available, &pm->lock, timeout_ms))
++            break;
++#else
++        if (pthread_cond_timedwait(&pm->work_available, &pm->lock, &until) != 0)
++            break;
++#endif
++    }
++    PM_UNLOCK(&pm->lock);
+ }
+ 
+ int piece_manager_is_piece_complete(PieceManager* pm, uint32_t piece_index) {
+@@ -278,15 +388,3 @@ uint32_t piece_manager_pieces_remaining(PieceManager* pm) {
+ 
+     return result;
+ }
+-
+-void piece_manager_release_piece(PieceManager* pm, uint32_t piece_index) {
+-    if (!pm || piece_index >= pm->num_pieces)
+-        return;
+-
+-    PieceInfo* pi = &pm->pieces[piece_index];
+-
+-    PM_LOCK(&pm->lock);
+-    if (pi->state == PIECE_IN_PROGRESS)
+-        pi->state = PIECE_MISSING;
+-    PM_UNLOCK(&pm->lock);
+-}
+diff --git a/tests/test_piece_manager.c b/tests/test_piece_manager.c
+index d9522ce..57a2f48 100644
+--- a/tests/test_piece_manager.c
++++ b/tests/test_piece_manager.c
+@@ -1,17 +1,10 @@
+ /**
+- * @brief Unit tests for piece_manager.c: creation/teardown, rarest-first
+- *        piece selection, block-by-block storage, SHA1 verification (both
+- *        the success and the corrupt-piece/re-download paths), and the
+- *        completion counters.
++ * @brief Unit tests for piece_manager.c: block claiming and ownership,
++ *        storing, release on disconnect, SHA1 failure recovery, selection
++ *        order and rarity. Compile with -DBLOCK_SIZE=4.
+  *
+- * Compiled with -DBLOCK_SIZE=4 (see the Makefile/CI step for this test)
+- * so a tiny, hand-computed torrent can still exercise the multi-block
+- * path without needing megabytes of test data.
+- *
+- * Builds a Torrent by hand rather than going through torrent_parse() —
+- * piece_manager.c only depends on a handful of Torrent fields (piece
+- * length, total length, per-piece SHA1 hashes), so this keeps the test
+- * self-contained and independent of the bencoder.
++ * These are deterministic, single-threaded tests that replay the call
++ * orders concurrent sessions can produce.
+  */
+ #include <stdio.h>
+ #include <string.h>
+@@ -80,162 +73,125 @@ static void test_create_rejects_bad_input(void) {
+     CHECK(piece_manager_create(&t) == NULL, "piece_manager_create: zero-piece torrent returns NULL");
+ }
+ 
+-static void test_block_storage_multi_block_piece(void) {
+-    Torrent* t = make_test_torrent();
+-    PieceManager* pm = piece_manager_create(t);
+-
+-    uint32_t begin, length;
+-
+-    /* First block of piece 0 not yet stored */
+-    int has_block = piece_manager_next_block(pm, 0, &begin, &length);
+-    CHECK(has_block == 1, "piece_manager_next_block: reports a block available before anything is stored");
+-    CHECK(begin == 0 && length == 4, "piece_manager_next_block: first block is [0, 4)");
+-
+-    int rc = piece_manager_store_block(pm, 0, 0, (const uint8_t*)"AAAA", 4);
+-    CHECK(rc == 1, "piece_manager_store_block: first of two blocks stores as 'still incomplete'");
+-    CHECK(piece_manager_is_piece_complete(pm, 0) == 0, "piece_manager_is_piece_complete: false after 1/2 blocks");
+-
+-    piece_manager_next_block(pm, 0, &begin, &length);
+-    CHECK(begin == 4 && length == 4, "piece_manager_next_block: second block is [4, 4)");
+-
+-    rc = piece_manager_store_block(pm, 0, 4, (const uint8_t*)"BBBB", 4);
+-    CHECK(rc == 2, "piece_manager_store_block: final block completes AND verifies the piece");
+-    CHECK(piece_manager_is_piece_complete(pm, 0) == 1, "piece_manager_is_piece_complete: true after verification");
+-    CHECK(memcmp(pm->file_buffer, PIECE0_DATA, 8) == 0, "piece_manager_store_block: bytes land at the correct buffer offset");
++#define ALL 0xC0 /* bitfield: peer has both pieces (MSB-first) */
+ 
+-    int no_more = piece_manager_next_block(pm, 0, &begin, &length);
+-    CHECK(no_more == 0, "piece_manager_next_block: no blocks left once piece is fully stored");
+-
+-    piece_manager_destroy(pm);
+-    free_test_torrent(t);
++static StoreResult put(PieceManager* pm, uint16_t s, uint32_t p, uint32_t begin, const char* d) {
++    return piece_manager_store_block(pm, s, p, begin, (const uint8_t*)d, 4);
+ }
+ 
+-static void test_corrupt_piece_is_rejected_and_resettable(void) {
+-    Torrent* t = make_test_torrent();
+-    PieceManager* pm = piece_manager_create(t);
+-
+-    /* Piece 1 is a single block; feed it the WRONG 4 bytes. */
+-    int rc = piece_manager_store_block(pm, 1, 0, (const uint8_t*)"ZZZZ", 4);
+-    CHECK(rc == -1, "piece_manager_store_block: corrupt final block fails SHA1 verification (-1)");
+-    CHECK(piece_manager_is_piece_complete(pm, 1) == 0, "piece_manager_is_piece_complete: false after failed verification");
+-
+-    uint32_t begin, length;
+-    int has_block = piece_manager_next_block(pm, 1, &begin, &length);
+-    CHECK(has_block == 1 && begin == 0, "piece_manager_next_block: piece is re-requestable from scratch after a bad hash");
+-
+-    /* Now feed the correct bytes — it should verify this time. */
+-    rc = piece_manager_store_block(pm, 1, 0, (const uint8_t*)PIECE1_DATA, 4);
+-    CHECK(rc == 2, "piece_manager_store_block: correct retry verifies successfully");
+-    CHECK(piece_manager_is_piece_complete(pm, 1) == 1, "piece_manager_is_piece_complete: true after successful retry");
+-
+-    piece_manager_destroy(pm);
+-    free_test_torrent(t);
++static ClaimResult claim(PieceManager* pm, uint16_t s, uint8_t bf, BlockRequest* r) {
++    return piece_manager_claim_block(pm, s, &bf, 1, r);
+ }
+ 
+-static void test_store_block_rejects_bad_arguments(void) {
++static void test_two_sessions_share_a_piece(void) {
+     Torrent* t = make_test_torrent();
+     PieceManager* pm = piece_manager_create(t);
++    BlockRequest a, b, c, d;
+ 
+-    int rc_bad_index = piece_manager_store_block(pm, 99, 0, (const uint8_t*)"AAAA", 4);
+-    CHECK(rc_bad_index == 0, "piece_manager_store_block: out-of-range piece_index rejected");
+-
+-    int rc_bad_begin = piece_manager_store_block(pm, 0, 100, (const uint8_t*)"AAAA", 4);
+-    CHECK(rc_bad_begin == 0, "piece_manager_store_block: begin past piece length rejected");
++    CHECK(claim(pm, 1, ALL, &a) == CLAIM_OK && a.piece == 0 && a.begin == 0, "claim: first block");
++    CHECK(claim(pm, 2, ALL, &b) == CLAIM_OK && b.piece == 0 && b.begin == 4, "claim: second session joins the same piece");
++    CHECK(claim(pm, 3, ALL, &c) == CLAIM_OK && c.piece == 1, "claim: next session starts the next piece");
++    CHECK(claim(pm, 4, ALL, &d) == CLAIM_WAIT, "claim: WAIT when every needed block is taken");
+ 
+-    int rc_overrun = piece_manager_store_block(pm, 0, 4, (const uint8_t*)"AAAAAAAA", 8);
+-    CHECK(rc_overrun == 0, "piece_manager_store_block: begin+length past piece length rejected");
++    CHECK(put(pm, 2, 0, 0, "AAAA") == STORE_REJECTED, "store: another session's block is rejected");
++    CHECK(put(pm, 2, 0, 4, "BBBB") == STORE_OK, "store: out-of-order block accepted");
++    CHECK(put(pm, 2, 0, 4, "XXXX") == STORE_REJECTED, "store: duplicate rejected");
++    CHECK(put(pm, 1, 0, 0, "AAAA") == STORE_COMPLETE, "store: last block completes the piece");
++    CHECK(memcmp(pm->file_buffer, PIECE0_DATA, 8) == 0, "store: bytes at the right offsets");
++    CHECK(pm->pieces_complete == 1, "store: piece counted once");
++    CHECK(claim(pm, 4, 0x80, &d) == CLAIM_NONE, "claim: NONE when the peer has nothing left we need");
+ 
+     piece_manager_destroy(pm);
+     free_test_torrent(t);
+ }
+ 
+-static void test_all_complete_and_pieces_remaining(void) {
++static void test_release_peer(void) {
+     Torrent* t = make_test_torrent();
+     PieceManager* pm = piece_manager_create(t);
++    BlockRequest a, b, c;
+ 
+-    CHECK(piece_manager_all_complete(pm) == 0, "piece_manager_all_complete: false with nothing downloaded");
+-    CHECK(piece_manager_pieces_remaining(pm) == 2, "piece_manager_pieces_remaining: 2 remaining initially");
++    claim(pm, 1, ALL, &a);
++    claim(pm, 2, ALL, &b);
++    uint64_t before = pm->generation;
++    piece_manager_release_peer(pm, 2);
++    CHECK(pm->generation != before, "release: waiting threads are signalled");
++    CHECK(pm->pieces[0].state == PIECE_ACTIVE, "release: piece stays active while another session holds a block");
++    CHECK(claim(pm, 3, ALL, &c) == CLAIM_OK && c.piece == 0 && c.begin == 4, "release: abandoned block is reassigned");
++    CHECK(put(pm, 2, 0, 4, "BBBB") == STORE_REJECTED, "release: the old owner can no longer store");
+ 
+-    piece_manager_store_block(pm, 0, 0, (const uint8_t*)"AAAA", 4);
+-    piece_manager_store_block(pm, 0, 4, (const uint8_t*)"BBBB", 4);
+-    CHECK(piece_manager_pieces_remaining(pm) == 1, "piece_manager_pieces_remaining: 1 remaining after piece 0");
+-
+-    piece_manager_store_block(pm, 1, 0, (const uint8_t*)PIECE1_DATA, 4);
+-    CHECK(piece_manager_all_complete(pm) == 1, "piece_manager_all_complete: true once every piece verifies");
+-    CHECK(piece_manager_pieces_remaining(pm) == 0, "piece_manager_pieces_remaining: 0 once fully complete");
++    piece_manager_release_peer(pm, 1);
++    piece_manager_release_peer(pm, 3);
++    CHECK(pm->pieces[0].state == PIECE_MISSING && pm->pieces[0].blocks_free == 2, "release: empty piece returns to MISSING");
+ 
+     piece_manager_destroy(pm);
+     free_test_torrent(t);
+ }
+ 
+-/* bitfield_len is (num_pieces + 7) / 8 = 1 byte for a 2-piece torrent.
+-   Bit layout is MSB-first: bit 7 of byte 0 = piece 0, bit 6 = piece 1. */
+-static void test_rarest_first_selection(void) {
++static void test_bad_hash_recovery(void) {
+     Torrent* t = make_test_torrent();
+     PieceManager* pm = piece_manager_create(t);
+-
+-    unsigned char peer_a_bitfield = 0x80; /* has piece 0 only */
+-    unsigned char peer_b_bitfield = 0xC0; /* has both pieces */
+-
+-    piece_manager_add_peer_bitfield(pm, &peer_a_bitfield, 1);
+-    piece_manager_add_peer_bitfield(pm, &peer_b_bitfield, 1);
+-    /* rarity: piece 0 = 2 peers, piece 1 = 1 peer -> piece 1 is rarer */
+-
+-    /* peer_b has both pieces; rarest-first must pick piece 1 (rarity 1) over
+-       piece 0 (rarity 2), even though piece 0 sorts first by index. */
+-    int chosen = piece_manager_select_piece(pm, &peer_b_bitfield, 1);
+-    CHECK(chosen == 1, "piece_manager_select_piece: picks the rarer piece (1), not just the first available");
+-    CHECK(pm->pieces[1].state == PIECE_IN_PROGRESS, "piece_manager_select_piece: marks the chosen piece IN_PROGRESS");
+-
+-    /* peer_a only has piece 0; even though piece 1 is rarer, peer_a can't
+-       supply it, so piece 0 must be selected instead. */
+-    int chosen_a = piece_manager_select_piece(pm, &peer_a_bitfield, 1);
+-    CHECK(chosen_a == 0, "piece_manager_select_piece: only offers pieces the given peer actually has");
+-
+-    /* Now nothing MISSING remains for peer_b (both pieces claimed). */
+-    int chosen_none = piece_manager_select_piece(pm, &peer_b_bitfield, 1);
+-    CHECK(chosen_none == -1, "piece_manager_select_piece: returns -1 once no MISSING piece is available for this peer");
++    BlockRequest a, b;
++
++    claim(pm, 1, 0x80, &a);
++    claim(pm, 2, 0x80, &b);
++    put(pm, 1, 0, 0, "ZZZZ");
++    CHECK(put(pm, 2, 0, 4, "BBBB") == STORE_BAD_SHARED, "bad hash: shared failure does not blame one session");
++    CHECK(pm->pieces[0].state == PIECE_MISSING && pm->pieces[0].exclusive, "bad hash: piece reset, now exclusive");
++    piece_manager_release_peer(pm, 1); /* must not disturb the next claimant */
++
++    CHECK(claim(pm, 2, 0x80, &a) == CLAIM_OK, "exclusive: one session claims");
++    CHECK(claim(pm, 3, 0x80, &b) == CLAIM_WAIT, "exclusive: others cannot join");
++    put(pm, 2, 0, 0, "AAAA");
++    piece_manager_release_peer(pm, 2);
++    CHECK(pm->pieces[0].blocks_have == 0, "exclusive: partial data is discarded on release");
++
++    claim(pm, 3, 0x80, &a);
++    put(pm, 3, 0, 0, "ZZZZ");
++    claim(pm, 3, 0x80, &a);
++    CHECK(put(pm, 3, 0, 4, "ZZZZ") == STORE_BAD_SOLE, "bad hash: sole supplier is identified");
++    claim(pm, 4, 0x80, &a);
++    put(pm, 4, 0, 0, "AAAA");
++    claim(pm, 4, 0x80, &a);
++    CHECK(put(pm, 4, 0, 4, "BBBB") == STORE_COMPLETE, "bad hash: a good retry completes");
++    CHECK(pm->pieces_complete == 1, "bad hash: counted exactly once");
+ 
+     piece_manager_destroy(pm);
+     free_test_torrent(t);
+ }
+ 
+-static void test_release_piece_resets_in_progress(void) {
++static void test_bad_arguments(void) {
+     Torrent* t = make_test_torrent();
+     PieceManager* pm = piece_manager_create(t);
++    BlockRequest a;
+ 
+-    unsigned char bitfield = 0xC0; /* peer has both pieces */
+-
+-    int chosen = piece_manager_select_piece(pm, &bitfield, 1);
+-    CHECK(pm->pieces[chosen].state == PIECE_IN_PROGRESS, "setup: selected piece is IN_PROGRESS");
+-
+-    piece_manager_release_piece(pm, (uint32_t)chosen);
+-    CHECK(pm->pieces[chosen].state == PIECE_MISSING, "piece_manager_release_piece: IN_PROGRESS piece resets to MISSING");
+-
+-    /* Releasing an already-complete piece must be a safe no-op. */
+-    piece_manager_store_block(pm, 1, 0, (const uint8_t*)PIECE1_DATA, 4);
+-    piece_manager_release_piece(pm, 1);
+-    CHECK(pm->pieces[1].state == PIECE_COMPLETE, "piece_manager_release_piece: does not disturb an already-COMPLETE piece");
++    claim(pm, 1, ALL, &a);
++    CHECK(put(pm, 1, 99, 0, "AAAA") == STORE_REJECTED, "store: bad piece index");
++    CHECK(put(pm, 1, 0, 100, "AAAA") == STORE_REJECTED, "store: begin past the piece");
++    CHECK(put(pm, 1, 0, 2, "AAAA") == STORE_REJECTED, "store: misaligned begin");
++    CHECK(piece_manager_store_block(pm, 1, 0, 0, (const uint8_t*)"AAAAAAAA", 8) == STORE_REJECTED, "store: oversize block");
++    CHECK(piece_manager_store_block(pm, 1, 0, 0, (const uint8_t*)"AA", 2) == STORE_REJECTED, "store: short block");
++    CHECK(put(pm, 1, 0, 0, "AAAA") == STORE_OK, "store: the claim survives rejected attempts");
+ 
+     piece_manager_destroy(pm);
+     free_test_torrent(t);
+ }
+ 
+-static void test_remove_peer_bitfield_decrements_rarity(void) {
++static void test_rarity(void) {
+     Torrent* t = make_test_torrent();
+     PieceManager* pm = piece_manager_create(t);
++    BlockRequest a;
++    uint8_t one = 0x80, both = ALL;
+ 
+-    unsigned char bitfield = 0x80; /* has piece 0 */
+-
+-    piece_manager_add_peer_bitfield(pm, &bitfield, 1);
+-    CHECK(pm->rarity[0] == 1, "piece_manager_add_peer_bitfield: rarity incremented on announce");
++    piece_manager_add_peer_bitfield(pm, &one, 1);
++    piece_manager_add_peer_bitfield(pm, &both, 1);
++    CHECK(claim(pm, 1, ALL, &a) == CLAIM_OK && a.piece == 1, "claim: rarest untouched piece first");
+ 
+-    piece_manager_remove_peer_bitfield(pm, &bitfield, 1);
+-    CHECK(pm->rarity[0] == 0, "piece_manager_remove_peer_bitfield: rarity decremented on disconnect");
+-
+-    /* Must never underflow below zero even if called more than announced. */
+-    piece_manager_remove_peer_bitfield(pm, &bitfield, 1);
+-    CHECK(pm->rarity[0] == 0, "piece_manager_remove_peer_bitfield: does not underflow past zero");
++    piece_manager_add_have(pm, 1);
++    CHECK(pm->rarity[1] == 2, "rarity: HAVE is counted");
++    piece_manager_remove_peer_bitfield(pm, &both, 1);
++    piece_manager_remove_peer_bitfield(pm, &both, 1);
++    piece_manager_remove_peer_bitfield(pm, &both, 1);
++    CHECK(pm->rarity[0] == 0 && pm->rarity[1] == 0, "rarity: never underflows");
+ 
+     piece_manager_destroy(pm);
+     free_test_torrent(t);
+@@ -244,14 +200,12 @@ static void test_remove_peer_bitfield_decrements_rarity(void) {
+ int main(void) {
+     test_create_and_destroy();
+     test_create_rejects_bad_input();
+-    test_block_storage_multi_block_piece();
+-    test_corrupt_piece_is_rejected_and_resettable();
+-    test_store_block_rejects_bad_arguments();
+-    test_all_complete_and_pieces_remaining();
+-    test_rarest_first_selection();
+-    test_release_piece_resets_in_progress();
+-    test_remove_peer_bitfield_decrements_rarity();
++    test_two_sessions_share_a_piece();
++    test_release_peer();
++    test_bad_hash_recovery();
++    test_bad_arguments();
++    test_rarity();
+ 
+     printf("\n%d passed, %d failed\n", g_pass, g_fail);
+     return g_fail == 0 ? 0 : 1;
+-}
+\ No newline at end of file
++}

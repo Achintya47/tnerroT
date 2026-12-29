@@ -1,0 +1,115 @@
+diff --git a/include/peer.h b/include/peer.h
+index ec33e82..f9ada60 100644
+--- a/include/peer.h
++++ b/include/peer.h
+@@ -42,6 +42,13 @@ typedef enum {
+ /* Standard block size used for piece requests (BEP 3 convention). */
+ #define BLOCK_SIZE (16 * 1024)
+ 
++/* Longest a blocking send/recv may stall before the peer is dropped, and
++   longest we wait for one requested block (keep-alives or HAVEs would
++   otherwise keep resetting the socket timeout forever). */
++#ifndef PEER_IO_TIMEOUT_SEC
++#define PEER_IO_TIMEOUT_SEC 30
++#endif
++
+ #define HANDSHAKE_LEN 68
+ #define PEER_ID_LEN   20
+ #define INFO_HASH_LEN 20
+diff --git a/src/downloader.c b/src/downloader.c
+index 88bb918..038ce0f 100644
+--- a/src/downloader.c
++++ b/src/downloader.c
+@@ -23,6 +23,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
+ #include "peer.h"
+ #include "downloader.h"
+@@ -117,7 +118,11 @@ static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* bitfie
+ /**
+  * @brief Requests every remaining block of 'piece_index' one at a time,
+  *        storing each as it arrives. Bails out (returning 0) on choke or
+- *        any I/O failure, leaving the piece manager to reset the piece.
++ *        any I/O failure.
++ * @return 1 piece complete; 0 failed and the caller still owns the piece,
++ *         so it must release it; -1 failed hash verification, where the
++ *         piece manager has already released it (releasing again could
++ *         free another thread's claim).
+  */
+ static int download_piece(PeerConnection* pc, PieceManager* pm, uint32_t piece_index) {
+     uint32_t begin, length;
+@@ -134,10 +139,17 @@ static int download_piece(PeerConnection* pc, PieceManager* pm, uint32_t piece_i
+         }
+ 
+         int got_this_block = 0;
++        time_t requested_at = time(NULL);
+ 
+         while (!got_this_block) {
+             PeerMessage msg;
+ 
++            if (difftime(time(NULL), requested_at) > PEER_IO_TIMEOUT_SEC) {
++                log_msg(LOG_WARN, pc->ip, pc->port,
++                    "timed out waiting for piece %u block @%u", piece_index, begin);
++                return 0;
++            }
++
+             if (!peer_recv_message(pc, &msg)) {
+                 log_msg(LOG_WARN, pc->ip, pc->port,
+                     "connection lost waiting for piece %u block @%u", piece_index, begin);
+@@ -160,7 +172,7 @@ static int download_piece(PeerConnection* pc, PieceManager* pm, uint32_t piece_i
+                         log_msg(LOG_WARN, pc->ip, pc->port,
+                             "piece %u FAILED SHA1 verification — discarding, will retry from another peer",
+                             piece_index);
+-                        return 0;
++                        return -1;
+                     }
+ 
+                     if (rc == 0) {
+@@ -244,8 +256,11 @@ void peer_download_session(Torrent* torrent, PieceManager* pm,
+ 
+         log_msg(LOG_DEBUG, pc.ip, pc.port, "selected piece %d (rarest-first)", piece_index);
+ 
+-        if (!download_piece(&pc, pm, (uint32_t)piece_index)) {
+-            piece_manager_release_piece(pm, (uint32_t)piece_index);
++        int rc = download_piece(&pc, pm, (uint32_t)piece_index);
++
++        if (rc != 1) {
++            if (rc == 0)
++                piece_manager_release_piece(pm, (uint32_t)piece_index);
+             break; /* connection is bad (or we got choked) — stop this peer */
+         }
+ 
+diff --git a/src/peer.c b/src/peer.c
+index 289ebf1..aa9672f 100644
+--- a/src/peer.c
++++ b/src/peer.c
+@@ -66,6 +66,17 @@ int recv_all(socket_t sock, void* buf, size_t len) {
+     return 1;
+ }
+ 
++/* Without this a silent peer blocks its thread in recv() forever. */
++static void set_io_timeouts(socket_t sock) {
++#ifdef _WIN32
++    DWORD tv = PEER_IO_TIMEOUT_SEC * 1000;
++#else
++    struct timeval tv = { PEER_IO_TIMEOUT_SEC, 0 };
++#endif
++    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
++    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
++}
++
+ /**
+  * @brief Connects with a bounded timeout instead of the OS default (which
+  *        on Windows can be ~20s and would stall a whole worker thread on a
+@@ -149,6 +160,8 @@ int peer_connect(PeerConnection* pc, uint32_t ip, uint16_t port) {
+     }
+ #endif
+ 
++    set_io_timeouts(pc->sock);
++
+     pc->ip   = ip;
+     pc->port = port;
+ 

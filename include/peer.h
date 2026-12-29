@@ -42,6 +42,13 @@ typedef enum {
 /* Standard block size used for piece requests (BEP 3 convention). */
 #define BLOCK_SIZE (16 * 1024)
 
+/* Longest a blocking send/recv may stall before the peer is dropped, and
+   longest we wait for one requested block (keep-alives or HAVEs would
+   otherwise keep resetting the socket timeout forever). */
+#ifndef PEER_IO_TIMEOUT_SEC
+#define PEER_IO_TIMEOUT_SEC 30
+#endif
+
 #define HANDSHAKE_LEN 68
 #define PEER_ID_LEN   20
 #define INFO_HASH_LEN 20

@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "peer.h"
 #include "downloader.h"
@@ -117,7 +118,11 @@ static int wait_until_unchoked(PeerConnection* pc, PieceManager* pm, int* bitfie
 /**
  * @brief Requests every remaining block of 'piece_index' one at a time,
  *        storing each as it arrives. Bails out (returning 0) on choke or
- *        any I/O failure, leaving the piece manager to reset the piece.
+ *        any I/O failure.
+ * @return 1 piece complete; 0 failed and the caller still owns the piece,
+ *         so it must release it; -1 failed hash verification, where the
+ *         piece manager has already released it (releasing again could
+ *         free another thread's claim).
  */
 static int download_piece(PeerConnection* pc, PieceManager* pm, uint32_t piece_index) {
     uint32_t begin, length;
@@ -134,9 +139,16 @@ static int download_piece(PeerConnection* pc, PieceManager* pm, uint32_t piece_i
         }
 
         int got_this_block = 0;
+        time_t requested_at = time(NULL);
 
         while (!got_this_block) {
             PeerMessage msg;
+
+            if (difftime(time(NULL), requested_at) > PEER_IO_TIMEOUT_SEC) {
+                log_msg(LOG_WARN, pc->ip, pc->port,
+                    "timed out waiting for piece %u block @%u", piece_index, begin);
+                return 0;
+            }
 
             if (!peer_recv_message(pc, &msg)) {
                 log_msg(LOG_WARN, pc->ip, pc->port,
@@ -160,7 +172,7 @@ static int download_piece(PeerConnection* pc, PieceManager* pm, uint32_t piece_i
                         log_msg(LOG_WARN, pc->ip, pc->port,
                             "piece %u FAILED SHA1 verification — discarding, will retry from another peer",
                             piece_index);
-                        return 0;
+                        return -1;
                     }
 
                     if (rc == 0) {
@@ -244,8 +256,11 @@ void peer_download_session(Torrent* torrent, PieceManager* pm,
 
         log_msg(LOG_DEBUG, pc.ip, pc.port, "selected piece %d (rarest-first)", piece_index);
 
-        if (!download_piece(&pc, pm, (uint32_t)piece_index)) {
-            piece_manager_release_piece(pm, (uint32_t)piece_index);
+        int rc = download_piece(&pc, pm, (uint32_t)piece_index);
+
+        if (rc != 1) {
+            if (rc == 0)
+                piece_manager_release_piece(pm, (uint32_t)piece_index);
             break; /* connection is bad (or we got choked) — stop this peer */
         }
 
